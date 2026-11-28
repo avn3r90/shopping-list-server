@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,9 @@ const (
 	DefaultWSPongTimeout  = 15 * time.Second
 	DefaultWSWriteTimeout = 10 * time.Second
 	DefaultWSDebounce     = 300 * time.Millisecond
+	DefaultWSReadLimit    = 4096
+	DefaultMaxWSPerUser   = 5
+	DefaultMaxWSPerIP     = 20
 )
 
 // SyncAvailableMessage is the WebSocket server->client notification payload per API.md 5.1.
@@ -34,9 +39,15 @@ type clientIncomingMsg struct {
 	ListIDs []string `json:"list_ids,omitempty"`
 }
 
+// ListAuthorizer resolves which user IDs have membership in any of listIDs.
+type ListAuthorizer interface {
+	ListAuthorizedUserIDsForLists(ctx context.Context, listIDs []string) (map[string]bool, error)
+}
+
 type wsClient struct {
 	deviceID        string
 	userID          string
+	clientIP        string
 	conn            *websocket.Conn
 	send            chan []byte
 	mu              sync.RWMutex
@@ -58,31 +69,37 @@ func (c *wsClient) matchesLists(listIDs []string) bool {
 	return false
 }
 
-func (c *wsClient) setSubscribedLists(listIDs []string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(listIDs) == 0 {
-		c.subscribedLists = nil
-		return
-	}
+func (c *wsClient) setSubscribedLists(listIDs []string) bool {
 	m := make(map[string]struct{}, len(listIDs))
 	for _, id := range listIDs {
-		if id != "" {
-			m[id] = struct{}{}
+		if !store.IsValidUUID(id) {
+			return false
 		}
+		m[id] = struct{}{}
 	}
-	c.subscribedLists = m
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(m) == 0 {
+		c.subscribedLists = nil
+	} else {
+		c.subscribedLists = m
+	}
+	return true
 }
 
 type WSHubConfig struct {
-	PingInterval time.Duration
-	PongTimeout  time.Duration
-	WriteTimeout time.Duration
-	Debounce     time.Duration
-	Logger       *slog.Logger
+	PingInterval   time.Duration
+	PongTimeout    time.Duration
+	WriteTimeout   time.Duration
+	Debounce       time.Duration
+	MaxPerUser     int
+	MaxPerIP       int
+	AllowedOrigins []string
+	Authorizer     ListAuthorizer
+	Logger         *slog.Logger
 }
 
-// WSHub manages active WebSocket connections and broadcasts sync_available signals.
+// WSHub manages active WebSocket connections and broadcasts list-authorized sync_available signals.
 type WSHub struct {
 	cfg    WSHubConfig
 	logger *slog.Logger
@@ -90,11 +107,13 @@ type WSHub struct {
 	mu      sync.RWMutex
 	clients map[*wsClient]struct{}
 	byDev   map[string]map[*wsClient]struct{}
+	byUser  map[string]int
+	byIP    map[string]int
 	closed  bool
 
-	batchMu     sync.Mutex
-	pending     *wsPendingBatch
-	batchTimer  *time.Timer
+	batchMu    sync.Mutex
+	pending    *wsPendingBatch
+	batchTimer *time.Timer
 }
 
 type wsPendingBatch struct {
@@ -117,6 +136,12 @@ func NewWSHub(cfg WSHubConfig) *WSHub {
 	if cfg.Debounce < 0 {
 		cfg.Debounce = DefaultWSDebounce
 	}
+	if cfg.MaxPerUser <= 0 {
+		cfg.MaxPerUser = DefaultMaxWSPerUser
+	}
+	if cfg.MaxPerIP <= 0 {
+		cfg.MaxPerIP = DefaultMaxWSPerIP
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -126,6 +151,8 @@ func NewWSHub(cfg WSHubConfig) *WSHub {
 		logger:  logger,
 		clients: make(map[*wsClient]struct{}),
 		byDev:   make(map[string]map[*wsClient]struct{}),
+		byUser:  make(map[string]int),
+		byIP:    make(map[string]int),
 	}
 }
 
@@ -133,8 +160,7 @@ func NewWSHub(cfg WSHubConfig) *WSHub {
 func (h *WSHub) IsDeviceConnected(deviceID string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	set := h.byDev[deviceID]
-	return len(set) > 0
+	return len(h.byDev[deviceID]) > 0
 }
 
 // ConnectedCount returns total active WebSocket connections.
@@ -142,6 +168,27 @@ func (h *WSHub) ConnectedCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return len(h.clients)
+}
+
+// IsOriginAllowed checks Origin when present (empty Origin from native mobile clients is permitted).
+func (h *WSHub) IsOriginAllowed(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if len(h.cfg.AllowedOrigins) > 0 {
+		for _, allowed := range h.cfg.AllowedOrigins {
+			if strings.EqualFold(strings.TrimSpace(allowed), origin) || strings.EqualFold(strings.TrimSpace(allowed), u.Host) {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 // NotifyChange implements sync.ChangeObserver, coalescing bursts within Debounce before broadcasting.
@@ -197,6 +244,21 @@ func (h *WSHub) flushBatch() {
 }
 
 func (h *WSHub) broadcast(version int64, originDeviceIDs []string, listIDs []string) {
+	var allowedUsers map[string]bool
+	if h.cfg.Authorizer != nil {
+		if len(listIDs) == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		m, err := h.cfg.Authorizer.ListAuthorizedUserIDsForLists(ctx, listIDs)
+		cancel()
+		if err != nil {
+			h.logger.Error("ws_authorize_failed", "err", err)
+			return
+		}
+		allowedUsers = m
+	}
+
 	msg := SyncAvailableMessage{
 		Type:            "sync_available",
 		Version:         version,
@@ -220,6 +282,9 @@ func (h *WSHub) broadcast(version int64, originDeviceIDs []string, listIDs []str
 		if soleAuthor != "" && c.deviceID == soleAuthor {
 			continue
 		}
+		if allowedUsers != nil && !allowedUsers[c.userID] {
+			continue
+		}
 		if !c.matchesLists(listIDs) {
 			continue
 		}
@@ -231,7 +296,6 @@ func (h *WSHub) broadcast(version int64, originDeviceIDs []string, listIDs []str
 		select {
 		case c.send <- payload:
 		default:
-			// Slow consumer: drop connection so it reconnects and pulls /sync.
 			h.logger.Warn("ws_slow_client_dropping", "device_id", c.deviceID)
 			c.cancel()
 		}
@@ -262,21 +326,55 @@ func (h *WSHub) Close() {
 	}
 }
 
-func (h *WSHub) register(c *wsClient) bool {
+var errTooManyConns = errors.New("too many websocket connections")
+
+func (h *WSHub) reserveSlot(userID, clientIP string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		return false
+		return errors.New("hub closed")
 	}
+	if h.byUser[userID] >= h.cfg.MaxPerUser {
+		return errTooManyConns
+	}
+	if clientIP != "" && h.byIP[clientIP] >= h.cfg.MaxPerIP {
+		return errTooManyConns
+	}
+	h.byUser[userID]++
+	if clientIP != "" {
+		h.byIP[clientIP]++
+	}
+	return nil
+}
+
+func (h *WSHub) releaseSlot(userID, clientIP string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.byUser[userID] <= 1 {
+		delete(h.byUser, userID)
+	} else {
+		h.byUser[userID]--
+	}
+	if clientIP != "" {
+		if h.byIP[clientIP] <= 1 {
+			delete(h.byIP, clientIP)
+		} else {
+			h.byIP[clientIP]--
+		}
+	}
+}
+
+func (h *WSHub) attachClient(c *wsClient) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.clients[c] = struct{}{}
 	if h.byDev[c.deviceID] == nil {
 		h.byDev[c.deviceID] = make(map[*wsClient]struct{})
 	}
 	h.byDev[c.deviceID][c] = struct{}{}
-	return true
 }
 
-func (h *WSHub) unregister(c *wsClient) {
+func (h *WSHub) detachClient(c *wsClient) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.clients, c)
@@ -288,14 +386,27 @@ func (h *WSHub) unregister(c *wsClient) {
 	}
 }
 
-// ServeConn upgrades an authenticated HTTP request to WebSocket and manages its lifecycle.
-func (h *WSHub) ServeConn(w http.ResponseWriter, r *http.Request, userID, deviceID string) {
-	conn, err := websocket.Accept(w, r, nil)
+// ServeConn validates Origin & connection limits, upgrades to WebSocket, and manages lifecycle.
+func (h *WSHub) ServeConn(w http.ResponseWriter, r *http.Request, userID, deviceID, clientIP string) {
+	if !h.IsOriginAllowed(r) {
+		http.Error(w, `{"error":{"code":"FORBIDDEN","message":"Origin not allowed."}}`, http.StatusForbidden)
+		return
+	}
+	if err := h.reserveSlot(userID, clientIP); err != nil {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, `{"error":{"code":"RATE_LIMITED","message":"Too many active WebSocket connections."}}`, http.StatusTooManyRequests)
+		return
+	}
+	defer h.releaseSlot(userID, clientIP)
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // Origin already verified explicitly above
+	})
 	if err != nil {
 		h.logger.Warn("ws_accept_failed", "err", err)
 		return
 	}
-	conn.SetReadLimit(16 * 1024)
+	conn.SetReadLimit(DefaultWSReadLimit)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -303,22 +414,15 @@ func (h *WSHub) ServeConn(w http.ResponseWriter, r *http.Request, userID, device
 	client := &wsClient{
 		deviceID: deviceID,
 		userID:   userID,
+		clientIP: clientIP,
 		conn:     conn,
 		send:     make(chan []byte, 32),
 		cancel:   cancel,
 	}
 
-	if listID := r.URL.Query().Get("list_id"); listID != "" {
-		client.setSubscribedLists([]string{listID})
-	}
+	h.attachClient(client)
+	defer h.detachClient(client)
 
-	if !h.register(client) {
-		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
-		return
-	}
-	defer h.unregister(client)
-
-	// One reader goroutine is required by coder/websocket so control frames (Pong/Close) are processed.
 	readErrCh := make(chan error, 1)
 	go func() {
 		defer close(readErrCh)
@@ -328,11 +432,32 @@ func (h *WSHub) ServeConn(w http.ResponseWriter, r *http.Request, userID, device
 				readErrCh <- err
 				return
 			}
-			if msgType == websocket.MessageText {
-				var msg clientIncomingMsg
-				if json.Unmarshal(data, &msg) == nil && msg.Type == "subscribe" {
-					client.setSubscribedLists(msg.ListIDs)
+			if msgType != websocket.MessageText {
+				_ = conn.Close(websocket.StatusUnsupportedData, "text messages only")
+				readErrCh <- errors.New("unsupported message type")
+				return
+			}
+			var msg clientIncomingMsg
+			dec := json.NewDecoder(strings.NewReader(string(data)))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&msg); err != nil {
+				_ = conn.Close(websocket.StatusPolicyViolation, "invalid message payload")
+				readErrCh <- err
+				return
+			}
+			switch msg.Type {
+			case "subscribe":
+				if !client.setSubscribedLists(msg.ListIDs) {
+					_ = conn.Close(websocket.StatusPolicyViolation, "invalid list_ids")
+					readErrCh <- errors.New("invalid list_ids")
+					return
 				}
+			case "ack":
+				// Permitted keepalive/ack message
+			default:
+				_ = conn.Close(websocket.StatusPolicyViolation, "unknown message type")
+				readErrCh <- errors.New("unknown message type")
+				return
 			}
 		}
 	}()

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -33,13 +34,19 @@ type RedeemResult struct {
 	DeviceToken string
 }
 
-// CreateInvite creates a new single-use invite and returns the stored Invite plus raw token.
+type DeviceInfo struct {
+	Device
+	UserDisplayName string
+	UserRole        string
+}
+
+// CreateInvite creates a new single-use invite (192-bit CSPRNG token) and returns the stored Invite plus raw token.
 func (s *Store) CreateInvite(ctx context.Context, in CreateInviteInput, now time.Time) (Invite, string, error) {
 	id, err := NewUUID()
 	if err != nil {
 		return Invite{}, "", err
 	}
-	rawToken, tokenHash, preview, err := GenerateToken("inv_live_")
+	rawToken, tokenHash, preview, err := GenerateToken("inv_live_", 24)
 	if err != nil {
 		return Invite{}, "", err
 	}
@@ -64,15 +71,15 @@ func (s *Store) CreateInvite(ctx context.Context, in CreateInviteInput, now time
 	}, rawToken, nil
 }
 
-// ListActiveInvites lists unredeemed and unexpired invites.
-func (s *Store) ListActiveInvites(ctx context.Context, requesterUserID string, isAdmin bool, now time.Time) ([]Invite, error) {
+// ListActiveInvites lists unredeemed and unexpired invites belonging to requester (or all if includeAll for CLI).
+func (s *Store) ListActiveInvites(ctx context.Context, requesterUserID string, includeAll bool, now time.Time) ([]Invite, error) {
 	query := `
 		SELECT id, invite_type, target_user_id, role, token_preview, created_by, expires_at
 		FROM invites
 		WHERE redeemed_at IS NULL AND expires_at > ?
 	`
 	args := []any{FormatTime(now)}
-	if !isAdmin {
+	if !includeAll {
 		query += ` AND created_by = ?`
 		args = append(args, requesterUserID)
 	}
@@ -109,8 +116,8 @@ func (s *Store) ListActiveInvites(ctx context.Context, requesterUserID string, i
 	return invites, nil
 }
 
-// DeleteInvite revokes/deletes an invite. Non-admins may only delete invites they created.
-func (s *Store) DeleteInvite(ctx context.Context, inviteID string, requesterUserID string, isAdmin bool) error {
+// DeleteInvite revokes/deletes an invite owned by requester (or any if bypassOwnership for CLI).
+func (s *Store) DeleteInvite(ctx context.Context, inviteID string, requesterUserID string, bypassOwnership bool) error {
 	var createdBy string
 	err := s.db.QueryRowContext(ctx, `SELECT created_by FROM invites WHERE id = ? AND redeemed_at IS NULL`, inviteID).Scan(&createdBy)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -119,7 +126,7 @@ func (s *Store) DeleteInvite(ctx context.Context, inviteID string, requesterUser
 	if err != nil {
 		return fmt.Errorf("lookup invite: %w", err)
 	}
-	if !isAdmin && createdBy != requesterUserID {
+	if !bypassOwnership && createdBy != requesterUserID {
 		return ErrForbidden
 	}
 	res, err := s.db.ExecContext(ctx, `DELETE FROM invites WHERE id = ?`, inviteID)
@@ -133,7 +140,8 @@ func (s *Store) DeleteInvite(ctx context.Context, inviteID string, requesterUser
 	return nil
 }
 
-// RedeemInvite atomically redeems a single-use invite token, creates user (if new_user) and device, and returns a raw device token.
+// RedeemInvite atomically redeems a single-use invite token and issues a 256-bit device token.
+// All invalid/expired/redeemed/disabled invite failures map uniformly to ErrInvalidInviteToken to prevent enumeration.
 func (s *Store) RedeemInvite(ctx context.Context, in RedeemInviteInput, now time.Time) (*RedeemResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -142,18 +150,21 @@ func (s *Store) RedeemInvite(ctx context.Context, in RedeemInviteInput, now time
 	defer func() { _ = tx.Rollback() }()
 
 	tokenHash := HashToken(in.InviteToken)
-	var invID, inviteType, role, expiresAtStr string
+	var invID, storedHash, inviteType, role, expiresAtStr string
 	var targetUserID, redeemedAt sql.NullString
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, invite_type, target_user_id, role, expires_at, redeemed_at
+		SELECT id, token_hash, invite_type, target_user_id, role, expires_at, redeemed_at
 		FROM invites
 		WHERE token_hash = ?
-	`, tokenHash).Scan(&invID, &inviteType, &targetUserID, &role, &expiresAtStr, &redeemedAt)
+	`, tokenHash).Scan(&invID, &storedHash, &inviteType, &targetUserID, &role, &expiresAtStr, &redeemedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInvalidInviteToken
 	}
 	if err != nil {
 		return nil, fmt.Errorf("query invite: %w", err)
+	}
+	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(tokenHash)) != 1 {
+		return nil, ErrInvalidInviteToken
 	}
 	if redeemedAt.Valid {
 		return nil, ErrInvalidInviteToken
@@ -204,15 +215,11 @@ func (s *Store) RedeemInvite(ctx context.Context, in RedeemInviteInput, now time
 			FROM users
 			WHERE id = ?
 		`, targetUserID.String).Scan(&user.ID, &user.DisplayName, &user.Role, &createdAtStr, &disabledInt)
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) || disabledInt != 0 {
 			return nil, ErrInvalidInviteToken
 		}
 		if err != nil {
 			return nil, fmt.Errorf("query target user: %w", err)
-		}
-		user.Disabled = disabledInt != 0
-		if user.Disabled {
-			return nil, ErrUserDisabled
 		}
 		createdAt, err := ParseTime(createdAtStr)
 		if err != nil {
@@ -227,7 +234,8 @@ func (s *Store) RedeemInvite(ctx context.Context, in RedeemInviteInput, now time
 	if err != nil {
 		return nil, err
 	}
-	rawDevToken, devTokenHash, _, err := GenerateToken("dev_live_")
+	// 256-bit device token
+	rawDevToken, devTokenHash, _, err := GenerateToken("dev_live_", 32)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +289,7 @@ func (s *Store) RedeemInvite(ctx context.Context, in RedeemInviteInput, now time
 	}, nil
 }
 
-// AuthenticateDevice resolves a raw Bearer token to its Device and User.
+// AuthenticateDevice resolves a raw Bearer token to its Device and User with constant-time hash verification.
 func (s *Store) AuthenticateDevice(ctx context.Context, rawToken string) (*User, *Device, error) {
 	tokenHash := HashToken(rawToken)
 	var u User
@@ -305,6 +313,9 @@ func (s *Store) AuthenticateDevice(ctx context.Context, rawToken string) (*User,
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("auth query: %w", err)
+	}
+	if subtle.ConstantTimeCompare([]byte(d.TokenHash), []byte(tokenHash)) != 1 {
+		return nil, nil, ErrUnauthorized
 	}
 	if revokedStr.Valid && revokedStr.String != "" {
 		return nil, nil, ErrTokenRevoked
@@ -330,20 +341,130 @@ func (s *Store) AuthenticateDevice(ctx context.Context, rawToken string) (*User,
 	return &u, &d, nil
 }
 
+// CreateWSTicket creates a short-lived single-use WebSocket ticket (256-bit) bound to a device.
+func (s *Store) CreateWSTicket(ctx context.Context, userID, deviceID string, ttl time.Duration, now time.Time) (string, time.Time, error) {
+	rawTicket, tokenHash, _, err := GenerateToken("wst_", 32)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	expiresAt := now.UTC().Truncate(time.Millisecond).Add(ttl)
+
+	// Best-effort purge of old expired tickets.
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM ws_tickets WHERE expires_at <= ?`, FormatTime(now.UTC()))
+
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO ws_tickets (token_hash, user_id, device_id, expires_at)
+		VALUES (?, ?, ?, ?)
+	`, tokenHash, userID, deviceID, FormatTime(expiresAt)); err != nil {
+		return "", time.Time{}, fmt.Errorf("insert ws ticket: %w", err)
+	}
+	return rawTicket, expiresAt, nil
+}
+
+// RedeemWSTicket atomically consumes a single-use WebSocket ticket and returns its active User and Device.
+func (s *Store) RedeemWSTicket(ctx context.Context, rawTicket string, now time.Time) (*User, *Device, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	tokenHash := HashToken(rawTicket)
+	var storedHash, expiresAtStr string
+	var usedAt sql.NullString
+	var u User
+	var d Device
+	var createdAtStr string
+	var disabledInt int
+	var fcmToken, lastSeenStr, revokedStr sql.NullString
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT t.token_hash, t.expires_at, t.used_at,
+		       d.id, d.user_id, d.name, d.platform, d.token_hash, d.fcm_token, d.last_seen_at, d.revoked_at,
+		       u.id, u.display_name, u.role, u.created_at, u.disabled
+		FROM ws_tickets t
+		JOIN devices d ON d.id = t.device_id
+		JOIN users u ON u.id = t.user_id
+		WHERE t.token_hash = ?
+	`, tokenHash).Scan(
+		&storedHash, &expiresAtStr, &usedAt,
+		&d.ID, &d.UserID, &d.Name, &d.Platform, &d.TokenHash, &fcmToken, &lastSeenStr, &revokedStr,
+		&u.ID, &u.DisplayName, &u.Role, &createdAtStr, &disabledInt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrInvalidWSTicket
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("query ws ticket: %w", err)
+	}
+	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(tokenHash)) != 1 {
+		return nil, nil, ErrInvalidWSTicket
+	}
+	if usedAt.Valid {
+		return nil, nil, ErrInvalidWSTicket
+	}
+	expiresAt, err := ParseTime(expiresAtStr)
+	if err != nil || !expiresAt.After(now.UTC()) {
+		return nil, nil, ErrInvalidWSTicket
+	}
+	if revokedStr.Valid && revokedStr.String != "" {
+		return nil, nil, ErrTokenRevoked
+	}
+	if disabledInt != 0 {
+		return nil, nil, ErrUserDisabled
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE ws_tickets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL
+	`, FormatTime(now), tokenHash)
+	if err != nil {
+		return nil, nil, fmt.Errorf("mark ws ticket used: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil, nil, ErrInvalidWSTicket
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("commit ws ticket: %w", err)
+	}
+
+	if fcmToken.Valid {
+		v := fcmToken.String
+		d.FCMToken = &v
+	}
+	if lastSeenStr.Valid {
+		if t, err := ParseTime(lastSeenStr.String); err == nil {
+			d.LastSeenAt = &t
+		}
+	}
+	if createdAt, err := ParseTime(createdAtStr); err == nil {
+		u.CreatedAt = createdAt
+	}
+	return &u, &d, nil
+}
+
 // TouchDeviceLastSeen updates last_seen_at for a device.
 func (s *Store) TouchDeviceLastSeen(ctx context.Context, deviceID string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE devices SET last_seen_at = ? WHERE id = ?`, FormatTime(now), deviceID)
 	return err
 }
 
-// ListMembers returns all non-disabled household members.
-func (s *Store) ListMembers(ctx context.Context, includeRole bool) ([]MemberSummary, error) {
+// ListMembersForUser returns the requesting user plus users who share at least one shopping list with them.
+func (s *Store) ListMembersForUser(ctx context.Context, userID string, includeRole bool) ([]MemberSummary, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, display_name, role
-		FROM users
-		WHERE disabled = 0
-		ORDER BY created_at ASC
-	`)
+		SELECT DISTINCT u.id, u.display_name, u.role
+		FROM users u
+		WHERE u.disabled = 0
+		  AND (
+		    u.id = ?
+		    OR EXISTS (
+		      SELECT 1
+		      FROM list_members lm1
+		      JOIN list_members lm2 ON lm1.list_id = lm2.list_id
+		      WHERE lm1.user_id = ? AND lm2.user_id = u.id
+		    )
+		  )
+		ORDER BY u.created_at ASC
+	`, userID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list members: %w", err)
 	}
@@ -364,21 +485,14 @@ func (s *Store) ListMembers(ctx context.Context, includeRole bool) ([]MemberSumm
 	return members, rows.Err()
 }
 
-// ListDevices returns active (non-revoked) devices for the user, or all devices if isAdmin.
-func (s *Store) ListDevices(ctx context.Context, userID string, isAdmin bool) ([]Device, error) {
-	query := `
+// ListDevices returns active (non-revoked) devices belonging to the given user.
+func (s *Store) ListDevices(ctx context.Context, userID string) ([]Device, error) {
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, user_id, name, platform, fcm_token, last_seen_at
 		FROM devices
-		WHERE revoked_at IS NULL
-	`
-	var args []any
-	if !isAdmin {
-		query += ` AND user_id = ?`
-		args = append(args, userID)
-	}
-	query += ` ORDER BY last_seen_at DESC`
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
+		WHERE revoked_at IS NULL AND user_id = ?
+		ORDER BY last_seen_at DESC
+	`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list devices: %w", err)
 	}
@@ -396,14 +510,78 @@ func (s *Store) ListDevices(ctx context.Context, userID string, isAdmin bool) ([
 			d.FCMToken = &v
 		}
 		if lastSeenStr.Valid {
-			t, err := ParseTime(lastSeenStr.String)
-			if err == nil {
+			if t, err := ParseTime(lastSeenStr.String); err == nil {
 				d.LastSeenAt = &t
 			}
 		}
 		devices = append(devices, d)
 	}
 	return devices, rows.Err()
+}
+
+// ListAllDevices returns all devices with owner metadata (for CLI administration).
+func (s *Store) ListAllDevices(ctx context.Context) ([]DeviceInfo, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT d.id, d.user_id, d.name, d.platform, d.fcm_token, d.last_seen_at, d.revoked_at,
+		       u.display_name, u.role
+		FROM devices d
+		JOIN users u ON u.id = d.user_id
+		ORDER BY d.last_seen_at DESC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list all devices: %w", err)
+	}
+	defer rows.Close()
+
+	var out []DeviceInfo
+	for rows.Next() {
+		var di DeviceInfo
+		var fcm, lastSeenStr, revokedStr sql.NullString
+		if err := rows.Scan(&di.ID, &di.UserID, &di.Name, &di.Platform, &fcm, &lastSeenStr, &revokedStr, &di.UserDisplayName, &di.UserRole); err != nil {
+			return nil, err
+		}
+		if fcm.Valid && fcm.String != "" {
+			v := fcm.String
+			di.FCMToken = &v
+		}
+		if lastSeenStr.Valid {
+			if t, err := ParseTime(lastSeenStr.String); err == nil {
+				di.LastSeenAt = &t
+			}
+		}
+		if revokedStr.Valid {
+			if t, err := ParseTime(revokedStr.String); err == nil {
+				di.RevokedAt = &t
+			}
+		}
+		out = append(out, di)
+	}
+	return out, rows.Err()
+}
+
+// ListAllUsers returns all users (for CLI administration).
+func (s *Store) ListAllUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, display_name, role, created_at, disabled FROM users ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var users []User
+	for rows.Next() {
+		var u User
+		var createdAtStr string
+		var disabledInt int
+		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Role, &createdAtStr, &disabledInt); err != nil {
+			return nil, err
+		}
+		u.Disabled = disabledInt != 0
+		if t, err := ParseTime(createdAtStr); err == nil {
+			u.CreatedAt = t
+		}
+		users = append(users, u)
+	}
+	return users, rows.Err()
 }
 
 // SetFCMToken registers or updates the FCM token for a device.
@@ -458,7 +636,8 @@ func (s *Store) ListDevicesWithFCM(ctx context.Context) ([]Device, error) {
 }
 
 // RevokeDevice sets revoked_at and clears fcm_token on the target device.
-func (s *Store) RevokeDevice(ctx context.Context, requesterUserID string, isAdmin bool, targetDeviceID string, now time.Time) error {
+// Non-CLI callers can only revoke their own devices (anti-IDOR).
+func (s *Store) RevokeDevice(ctx context.Context, requesterUserID string, bypassOwnership bool, targetDeviceID string, now time.Time) error {
 	var ownerID string
 	var revokedStr sql.NullString
 	err := s.db.QueryRowContext(ctx, `SELECT user_id, revoked_at FROM devices WHERE id = ?`, targetDeviceID).Scan(&ownerID, &revokedStr)
@@ -468,7 +647,7 @@ func (s *Store) RevokeDevice(ctx context.Context, requesterUserID string, isAdmi
 	if err != nil {
 		return fmt.Errorf("lookup device: %w", err)
 	}
-	if !isAdmin && ownerID != requesterUserID {
+	if !bypassOwnership && ownerID != requesterUserID {
 		return ErrForbidden
 	}
 	if revokedStr.Valid {
@@ -476,6 +655,30 @@ func (s *Store) RevokeDevice(ctx context.Context, requesterUserID string, isAdmi
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE devices SET revoked_at = ?, fcm_token = NULL WHERE id = ?`, FormatTime(now), targetDeviceID)
 	return err
+}
+
+// DisableUser disables a user account and revokes all of their active devices.
+func (s *Store) DisableUser(ctx context.Context, userID string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `UPDATE users SET disabled = 1 WHERE id = ?`, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	nowStr := FormatTime(now)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE devices SET revoked_at = COALESCE(revoked_at, ?), fcm_token = NULL WHERE user_id = ?
+	`, nowStr, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CountUsers returns total user count (used by CLI bootstrap).

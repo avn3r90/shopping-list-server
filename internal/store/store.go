@@ -6,6 +6,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +49,9 @@ func Open(path string) (*Store, error) {
 	if err := s.Migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		_ = os.Chmod(path, 0o600)
 	}
 	return s, nil
 }

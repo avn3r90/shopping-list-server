@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Szybki obraz produkcyjny na alpine:latest z gotowych statycznych binarek (bez kompilacji na RPi Zero 2)
-FROM alpine:latest
+# Szybki obraz produkcyjny na przypiętej wersji Alpine z gotowych statycznych binarek
+FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -H -u 10001 shoplist \
@@ -16,10 +16,10 @@ RUN arch="$(uname -m)" && \
         armv7l|armv7|arm|armv6l) cp /tmp/bin/shoplist-server-linux-armv7 /usr/local/bin/server ;; \
         *) echo "Unsupported architecture: $arch" >&2 && exit 1 ;; \
     esac && \
-    chmod +x /usr/local/bin/server && \
+    chmod 0555 /usr/local/bin/server && \
     rm -rf /tmp/bin
 
-USER shoplist
+USER 10001:10001
 WORKDIR /app
 
 ENV LISTEN_ADDR=:8080 \

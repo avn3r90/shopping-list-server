@@ -35,9 +35,9 @@ func (s *Service) AddObserver(obs ChangeObserver) {
 	}
 }
 
-// GetDelta returns changes since the given version up to limit records.
-func (s *Service) GetDelta(ctx context.Context, since int64, limit int) (*store.SyncDelta, error) {
-	return s.store.GetSyncDelta(ctx, since, limit, s.now())
+// GetDelta returns changes since the given version up to limit records visible to userID.
+func (s *Service) GetDelta(ctx context.Context, userID string, since int64, limit int) (*store.SyncDelta, error) {
+	return s.store.GetSyncDelta(ctx, userID, since, limit, s.now())
 }
 
 // ApplyChanges applies a batch of client mutations and notifies observers if version advanced.

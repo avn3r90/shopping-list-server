@@ -26,6 +26,8 @@ var (
 	ErrSyncResetRequired  = errors.New("sync reset required")
 	ErrListNotFound       = errors.New("list not found")
 	ErrListDeleted        = errors.New("list deleted")
+	ErrLimitExceeded      = errors.New("limit exceeded")
+	ErrInvalidWSTicket    = errors.New("invalid ws ticket")
 )
 
 type User struct {
@@ -105,13 +107,17 @@ func IsValidUUID(s string) bool {
 	return uuidRegex.MatchString(s)
 }
 
-// GenerateToken creates a random opaque token with prefix, its SHA-256 hash, and a preview.
-func GenerateToken(prefix string) (raw string, hash string, preview string, err error) {
-	var b [16]byte
-	if _, err = rand.Read(b[:]); err != nil {
+// GenerateToken creates a random opaque token with prefix and numBytes of CSPRNG entropy,
+// returning the raw token, its SHA-256 hex hash, and a safe non-secret preview.
+func GenerateToken(prefix string, numBytes int) (raw string, hash string, preview string, err error) {
+	if numBytes < 16 {
+		numBytes = 16
+	}
+	b := make([]byte, numBytes)
+	if _, err = rand.Read(b); err != nil {
 		return "", "", "", fmt.Errorf("rand.Read: %w", err)
 	}
-	hexStr := hex.EncodeToString(b[:])
+	hexStr := hex.EncodeToString(b)
 	raw = prefix + hexStr
 	hash = HashToken(raw)
 	if len(raw) > 16 {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ func (f fakeRecipeFetcher) Fetch(_ context.Context, _ string) (*recipes.RecipeIm
 	return f.res, f.err
 }
 
-func setupTestServer(t *testing.T) (*store.Store, http.Handler, string) {
+func setupTestServerWithDeps(t *testing.T, depsModifier func(*api.RouterDeps)) (*store.Store, http.Handler, string) {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -47,16 +48,23 @@ func setupTestServer(t *testing.T) (*store.Store, http.Handler, string) {
 				{Qty: nil, Unit: nil, Name: "sól i pieprz", Note: &noteTaste},
 			},
 		},
-	}, syncSvc)
+	}, syncSvc, nil)
 
-	router := api.NewRouter(api.RouterDeps{
+	deps := api.RouterDeps{
 		Store:           st,
 		SyncService:     syncSvc,
 		RedeemLimiter:   api.NewRateLimiter(100, time.Minute),
+		TicketLimiter:   api.NewRateLimiter(100, time.Minute),
+		TokenLimiter:    api.NewRateLimiter(500, time.Minute),
+		RecipeLimiter:   api.NewRateLimiter(20, time.Hour),
 		RecipeImport:    recipeHandler.ImportRecipe,
 		ItemsFromRecipe: recipeHandler.AddItemsFromRecipe,
-	})
+	}
+	if depsModifier != nil {
+		depsModifier(&deps)
+	}
 
+	router := api.NewRouter(deps)
 	_, invToken, err := st.CreateInvite(context.Background(), store.CreateInviteInput{
 		InviteType: "new_user",
 		Role:       "admin",
@@ -73,7 +81,9 @@ func doJSON(t *testing.T, handler http.Handler, method, path, token string, body
 	t.Helper()
 	var buf bytes.Buffer
 	if body != nil {
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+		if raw, ok := body.(string); ok {
+			buf.WriteString(raw)
+		} else if err := json.NewEncoder(&buf).Encode(body); err != nil {
 			t.Fatalf("encode body: %v", err)
 		}
 	}
@@ -87,13 +97,49 @@ func doJSON(t *testing.T, handler http.Handler, method, path, token string, body
 	return rec
 }
 
-func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
-	_, router, bootstrapInvite := setupTestServer(t)
+type redeemedClient struct {
+	UserID      string
+	DeviceID    string
+	DeviceToken string
+}
 
-	// 1. Public health
+func redeemUser(t *testing.T, router http.Handler, invToken, name, devName string) redeemedClient {
+	t.Helper()
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/auth/redeem", "", map[string]any{
+		"invite_token": invToken,
+		"display_name": name,
+		"device_name":  devName,
+		"platform":     "android",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("redeem %s expected 201, got %d: %s", name, rec.Code, rec.Body.String())
+	}
+	var out struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+		Device struct {
+			ID string `json:"id"`
+		} `json:"device"`
+		DeviceToken string `json:"device_token"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return redeemedClient{UserID: out.User.ID, DeviceID: out.Device.ID, DeviceToken: out.DeviceToken}
+}
+
+func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
+	_, router, bootstrapInvite := setupTestServerWithDeps(t, nil)
+
+	// 1. Public health & security headers
 	rec := doJSON(t, router, http.MethodGet, "/api/v1/health", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("health expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rec.Header().Get("Cache-Control") != "no-store" ||
+		rec.Header().Get("X-Frame-Options") != "DENY" ||
+		rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("unexpected security headers: %v", rec.Header())
 	}
 
 	// 2. Protected endpoint without auth -> 401 UNAUTHORIZED
@@ -103,31 +149,10 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 	}
 
 	// 3. Redeem admin invite
-	rec = doJSON(t, router, http.MethodPost, "/api/v1/auth/redeem", "", map[string]any{
-		"invite_token": bootstrapInvite,
-		"display_name": "Tomek",
-		"device_name":  "Pixel 8",
-		"platform":     "android",
-	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("redeem expected 201, got %d: %s", rec.Code, rec.Body.String())
-	}
-	var redeemResp struct {
-		User struct {
-			ID string `json:"id"`
-		} `json:"user"`
-		Device struct {
-			ID string `json:"id"`
-		} `json:"device"`
-		DeviceToken string `json:"device_token"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &redeemResp); err != nil {
-		t.Fatal(err)
-	}
-	adminTok := redeemResp.DeviceToken
+	tomek := redeemUser(t, router, bootstrapInvite, "Tomek", "Pixel 8")
 
 	// 4. Create member invite & redeem as Ania
-	rec = doJSON(t, router, http.MethodPost, "/api/v1/invites", adminTok, map[string]any{
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/invites", tomek.DeviceToken, map[string]any{
 		"invite_type": "new_user",
 		"role":        "member",
 		"ttl_seconds": 3600,
@@ -142,27 +167,10 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 		InviteToken string `json:"invite_token"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &invResp)
-
-	rec = doJSON(t, router, http.MethodPost, "/api/v1/auth/redeem", "", map[string]any{
-		"invite_token": invResp.InviteToken,
-		"display_name": "Ania",
-		"device_name":  "Pixel 8 Ani",
-		"platform":     "android",
-	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("redeem Ania expected 201, got %d: %s", rec.Code, rec.Body.String())
-	}
-	var aniaRedeem struct {
-		Device struct {
-			ID string `json:"id"`
-		} `json:"device"`
-		DeviceToken string `json:"device_token"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &aniaRedeem)
-	aniaTok := aniaRedeem.DeviceToken
+	ania := redeemUser(t, router, invResp.InviteToken, "Ania", "Pixel 8 Ani")
 
 	// 5. Member cannot create admin invite (403 FORBIDDEN)
-	rec = doJSON(t, router, http.MethodPost, "/api/v1/invites", aniaTok, map[string]any{
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/invites", ania.DeviceToken, map[string]any{
 		"invite_type": "new_user",
 		"role":        "admin",
 	})
@@ -171,22 +179,18 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 	}
 
 	// 6. FCM token PUT / DELETE
-	rec = doJSON(t, router, http.MethodPut, "/api/v1/devices/current/fcm-token", aniaTok, map[string]any{
+	rec = doJSON(t, router, http.MethodPut, "/api/v1/devices/current/fcm-token", ania.DeviceToken, map[string]any{
 		"fcm_token": "fcm_abc_123",
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("put fcm expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	rec = doJSON(t, router, http.MethodGet, "/api/v1/me", aniaTok, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("me expected 200, got %d", rec.Code)
-	}
 
-	// 7. Push changes & pull sync
+	// 7. Ania creates a list and shares it with Tomek -> Tomek receives it in /sync
 	nowStr := store.FormatTime(time.Now().UTC())
 	listID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	itemID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	rec = doJSON(t, router, http.MethodPost, "/api/v1/changes", aniaTok, map[string]any{
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/changes", ania.DeviceToken, map[string]any{
 		"mutations": []map[string]any{
 			{
 				"mutation_id": "11111111-1111-4111-8111-111111111111",
@@ -207,8 +211,14 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("post changes expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/lists/"+listID+"/members", ania.DeviceToken, map[string]any{
+		"user_id": tomek.UserID,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("share list expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
 
-	rec = doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", adminTok, nil)
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", tomek.DeviceToken, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("sync expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -220,14 +230,14 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected sync delta: %+v", syncResp)
 	}
 
-	// 8. Admin revokes Ania's device -> subsequent call gets 401 TOKEN_REVOKED
-	rec = doJSON(t, router, http.MethodDelete, "/api/v1/devices/"+aniaRedeem.Device.ID, adminTok, nil)
+	// 8. Logout current device -> subsequent call gets 401 TOKEN_REVOKED
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/auth/logout", ania.DeviceToken, nil)
 	if rec.Code != http.StatusNoContent {
-		t.Fatalf("revoke device expected 204, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("logout expected 204, got %d: %s", rec.Code, rec.Body.String())
 	}
-	rec = doJSON(t, router, http.MethodGet, "/api/v1/me", aniaTok, nil)
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/me", ania.DeviceToken, nil)
 	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("revoked device expected 401, got %d", rec.Code)
+		t.Fatalf("logged out device expected 401, got %d", rec.Code)
 	}
 	var errEnv api.ErrorEnvelope
 	_ = json.Unmarshal(rec.Body.Bytes(), &errEnv)
@@ -236,7 +246,7 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 	}
 
 	// 9. Recipe import & add items from recipe (including idempotency)
-	rec = doJSON(t, router, http.MethodPost, "/api/v1/recipes/import", adminTok, map[string]any{
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/recipes/import", tomek.DeviceToken, map[string]any{
 		"url": "https://www.jadlonomia.com/przepisy/zupa-z-dyni/",
 	})
 	if rec.Code != http.StatusOK {
@@ -255,7 +265,7 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 			},
 		},
 	}
-	rec = doJSON(t, router, http.MethodPost, "/api/v1/lists/"+listID+"/items:from-recipe", adminTok, fromRecipePayload)
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/lists/"+listID+"/items:from-recipe", tomek.DeviceToken, fromRecipePayload)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("from-recipe expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -267,9 +277,234 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected created items: %+v", fromResp.CreatedItems)
 	}
 
-	// Replay with same mutation_id -> 200 OK without duplicating items
-	rec = doJSON(t, router, http.MethodPost, "/api/v1/lists/"+listID+"/items:from-recipe", adminTok, fromRecipePayload)
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/lists/"+listID+"/items:from-recipe", tomek.DeviceToken, fromRecipePayload)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("from-recipe replay expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSecurityIDORAcrossAllEndpoints(t *testing.T) {
+	st, router, invA := setupTestServerWithDeps(t, nil)
+	userA := redeemUser(t, router, invA, "UserA", "PhoneA")
+
+	_, invB, _ := st.CreateInvite(context.Background(), store.CreateInviteInput{
+		InviteType: "new_user", Role: "member", CreatedBy: store.SystemCreatorID, TTL: time.Hour,
+	}, time.Now())
+	userB := redeemUser(t, router, invB, "UserB", "PhoneB")
+
+	// User A creates an invite (should not be visible/deletable by User B)
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/invites", userA.DeviceToken, map[string]any{
+		"invite_type": "new_user", "role": "member",
+	})
+	var invAResp struct {
+		Invite struct {
+			ID string `json:"id"`
+		} `json:"invite"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &invAResp)
+
+	// User A creates private list L1 and item I1
+	nowStr := store.FormatTime(time.Now().UTC())
+	listA := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	itemA := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/changes", userA.DeviceToken, map[string]any{
+		"mutations": []map[string]any{
+			{
+				"mutation_id": "11111111-1111-4111-8111-111111111111",
+				"type":        "list_upsert",
+				"entity_id":   listA,
+				"updated_at":  nowStr,
+				"payload":     map[string]any{"name": "Sekretna A", "sort_order": 0},
+			},
+			{
+				"mutation_id": "22222222-2222-4222-8222-222222222222",
+				"type":        "item_upsert",
+				"entity_id":   itemA,
+				"updated_at":  nowStr,
+				"payload":     map[string]any{"list_id": listA, "name": "Tajny produkt", "checked": false},
+			},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Body.String())
+	}
+
+	// B cannot see A's list/items or A in /sync
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", userB.DeviceToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code)
+	}
+	var deltaB store.SyncDelta
+	_ = json.Unmarshal(rec.Body.Bytes(), &deltaB)
+	if len(deltaB.Lists) != 0 || len(deltaB.Items) != 0 || len(deltaB.Members) != 1 || deltaB.Members[0].ID != userB.UserID {
+		t.Fatalf("IDOR in /sync: userB saw %+v", deltaB)
+	}
+
+	// B cannot see A in /me
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/me", userB.DeviceToken, nil)
+	var meB struct {
+		Members []store.MemberSummary `json:"members"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &meB)
+	if len(meB.Members) != 1 || meB.Members[0].ID != userB.UserID {
+		t.Fatalf("IDOR in /me: userB saw %+v", meB.Members)
+	}
+
+	// B cannot see A's devices or revoke A's device
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/devices", userB.DeviceToken, nil)
+	if strings.Contains(rec.Body.String(), userA.DeviceID) {
+		t.Fatalf("IDOR in /devices: userB saw userA's device")
+	}
+	rec = doJSON(t, router, http.MethodDelete, "/api/v1/devices/"+userA.DeviceID, userB.DeviceToken, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("IDOR DELETE /devices expected 403, got %d", rec.Code)
+	}
+
+	// B cannot see or delete A's invite
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/invites", userB.DeviceToken, nil)
+	if strings.Contains(rec.Body.String(), invAResp.Invite.ID) {
+		t.Fatalf("IDOR in GET /invites")
+	}
+	rec = doJSON(t, router, http.MethodDelete, "/api/v1/invites/"+invAResp.Invite.ID, userB.DeviceToken, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("IDOR DELETE /invites expected 403, got %d", rec.Code)
+	}
+
+	// B cannot mutate A's list or items via /changes
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/changes", userB.DeviceToken, map[string]any{
+		"mutations": []map[string]any{
+			{
+				"mutation_id": "33333333-3333-4333-8333-333333333333",
+				"type":        "list_upsert",
+				"entity_id":   listA,
+				"updated_at":  store.FormatTime(time.Now().UTC().Add(time.Second)),
+				"payload":     map[string]any{"name": "Zhakowana", "sort_order": 0},
+			},
+			{
+				"mutation_id": "44444444-4444-4444-8444-444444444444",
+				"type":        "item_upsert",
+				"entity_id":   itemA,
+				"updated_at":  store.FormatTime(time.Now().UTC().Add(time.Second)),
+				"payload":     map[string]any{"list_id": listA, "name": "Hacked", "checked": true},
+			},
+			{
+				"mutation_id": "55555555-5555-4555-8555-555555555555",
+				"type":        "list_delete",
+				"entity_id":   listA,
+				"updated_at":  store.FormatTime(time.Now().UTC().Add(time.Second)),
+				"payload":     map[string]any{},
+			},
+			{
+				"mutation_id": "66666666-6666-4666-8666-666666666666",
+				"type":        "item_delete",
+				"entity_id":   itemA,
+				"updated_at":  store.FormatTime(time.Now().UTC().Add(time.Second)),
+				"payload":     map[string]any{"list_id": listA},
+			},
+		},
+	})
+	var chResp struct {
+		Results []store.MutationResult `json:"results"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &chResp)
+	for i, res := range chResp.Results {
+		if res.Status != "rejected" || res.Error == nil || res.Error.Code != "FORBIDDEN" {
+			t.Fatalf("IDOR /changes mut %d expected rejected FORBIDDEN, got %+v", i, res)
+		}
+	}
+
+	// B cannot add items from recipe or add members to A's list
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/lists/"+listA+"/items:from-recipe", userB.DeviceToken, map[string]any{
+		"scale": 1.0,
+		"recipe": map[string]any{
+			"title":       "Test",
+			"ingredients": []map[string]any{{"name": "cukier"}},
+		},
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("IDOR :from-recipe expected 403, got %d", rec.Code)
+	}
+
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/lists/"+listA+"/members", userB.DeviceToken, map[string]any{
+		"user_id": userB.UserID,
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("IDOR add-member expected 403, got %d", rec.Code)
+	}
+}
+
+func TestSecurityStrictJSONLimitsRateLimitAndTrustedProxy(t *testing.T) {
+	_, router, inv := setupTestServerWithDeps(t, func(d *api.RouterDeps) {
+		d.TrustedProxies = api.ParseTrustedProxies("10.0.0.1/32")
+		d.RedeemLimiter = api.NewRateLimiter(10, time.Minute).WithFailureLockout(3, time.Minute)
+		d.RecipeLimiter = api.NewRateLimiter(2, time.Hour)
+	})
+
+	// 1. Strict JSON rejects unknown fields and trailing data
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/auth/redeem", "", `{"invite_token":"x","display_name":"A","device_name":"D","unknown_field":1}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown JSON field expected 400, got %d", rec.Code)
+	}
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/auth/redeem", "", `{"invite_token":"x","display_name":"A","device_name":"D"}{"extra":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON expected 400, got %d", rec.Code)
+	}
+
+	// 2. Oversized body (> 1 MB) returns 413
+	huge := `{"invite_token":"` + strings.Repeat("a", (1<<20)+100) + `","display_name":"A","device_name":"D"}`
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/auth/redeem", "", huge)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body expected 413, got %d", rec.Code)
+	}
+
+	// 3. Failure lockout on /auth/redeem & X-Forwarded-For spoofing ignored from untrusted RemoteAddr
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/redeem", strings.NewReader(`{"invite_token":"bad_tok","display_name":"A","device_name":"D"}`))
+		req.RemoteAddr = "198.51.100.10:1234"
+		// Attacker tries to spoof X-Forwarded-For to bypass rate limit
+		req.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('1'+i)))
+		r := httptest.NewRecorder()
+		router.ServeHTTP(r, req)
+		if r.Code != http.StatusUnauthorized {
+			t.Fatalf("bad invite attempt #%d expected 401, got %d", i+1, r.Code)
+		}
+	}
+	// 4th attempt from same untrusted RemoteAddr (even with different XFF!) must be locked out -> 429
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/redeem", strings.NewReader(`{"invite_token":"`+inv+`","display_name":"A","device_name":"D"}`))
+	req.RemoteAddr = "198.51.100.10:1234"
+	req.Header.Set("X-Forwarded-For", "203.0.113.99")
+	lockedRec := httptest.NewRecorder()
+	router.ServeHTTP(lockedRec, req)
+	if lockedRec.Code != http.StatusTooManyRequests || lockedRec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 lockout ignoring spoofed XFF, got %d", lockedRec.Code)
+	}
+
+	// Redeem from trusted proxy IP 10.0.0.1 with XFF works and respects recipe import rate limit (2/h)
+	goodReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/redeem", strings.NewReader(`{"invite_token":"`+inv+`","display_name":"Tomek","device_name":"Pixel"}`))
+	goodReq.RemoteAddr = "10.0.0.1:4444"
+	goodReq.Header.Set("X-Forwarded-For", "203.0.113.55")
+	goodRec := httptest.NewRecorder()
+	router.ServeHTTP(goodRec, goodReq)
+	if goodRec.Code != http.StatusCreated {
+		t.Fatalf("trusted proxy redeem expected 201, got %d: %s", goodRec.Code, goodRec.Body.String())
+	}
+	var out struct {
+		DeviceToken string `json:"device_token"`
+	}
+	_ = json.Unmarshal(goodRec.Body.Bytes(), &out)
+
+	for i := 0; i < 2; i++ {
+		r := doJSON(t, router, http.MethodPost, "/api/v1/recipes/import", out.DeviceToken, map[string]any{
+			"url": "https://www.jadlonomia.com/przepisy/zupa-z-dyni/",
+		})
+		if r.Code != http.StatusOK {
+			t.Fatalf("recipe import #%d expected 200, got %d", i+1, r.Code)
+		}
+	}
+	r3 := doJSON(t, router, http.MethodPost, "/api/v1/recipes/import", out.DeviceToken, map[string]any{
+		"url": "https://www.jadlonomia.com/przepisy/zupa-z-dyni/",
+	})
+	if r3.Code != http.StatusTooManyRequests {
+		t.Fatalf("recipe import #3 expected 429, got %d", r3.Code)
 	}
 }

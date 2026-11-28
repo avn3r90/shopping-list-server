@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -10,11 +11,19 @@ import (
 )
 
 type AuthHandler struct {
-	store *store.Store
+	store         *store.Store
+	logger        *slog.Logger
+	redeemLimiter *RateLimiter
+	trusted       *TrustedProxies
 }
 
-func NewAuthHandler(st *store.Store) *AuthHandler {
-	return &AuthHandler{store: st}
+func NewAuthHandler(st *store.Store, logger *slog.Logger, redeemLimiter *RateLimiter, trusted *TrustedProxies) *AuthHandler {
+	return &AuthHandler{
+		store:         st,
+		logger:        logger,
+		redeemLimiter: redeemLimiter,
+		trusted:       trusted,
+	}
 }
 
 type createInviteRequest struct {
@@ -28,8 +37,8 @@ func (h *AuthHandler) CreateInvite(w http.ResponseWriter, r *http.Request) {
 	auth, _ := AuthFromContext(r.Context())
 
 	var req createInviteRequest
-	if err := decodeJSONLoose(r, &req); err != nil {
-		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid JSON request body.", nil)
+	if err := decodeStrictJSON(w, r, &req, DefaultMaxBodyBytes); err != nil {
+		handleDecodeError(w, r, err)
 		return
 	}
 
@@ -70,25 +79,12 @@ func (h *AuthHandler) CreateInvite(w http.ResponseWriter, r *http.Request) {
 			}
 			targetID = *req.TargetUserID
 		}
-		if targetID != auth.User.ID && auth.User.Role != "admin" {
-			WriteError(w, r, http.StatusForbidden, "FORBIDDEN", "Only admins can link devices for other users.", nil)
-			return
-		}
-		targetUser, err := h.store.GetUser(r.Context(), targetID)
-		if errors.Is(err, store.ErrNotFound) {
-			WriteError(w, r, http.StatusNotFound, "NOT_FOUND", "Target user not found.", nil)
-			return
-		}
-		if err != nil {
-			WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to look up target user.", nil)
-			return
-		}
-		if targetUser.Disabled {
-			WriteError(w, r, http.StatusForbidden, "USER_DISABLED", "Target user is disabled.", nil)
+		if targetID != auth.User.ID {
+			WriteError(w, r, http.StatusForbidden, "FORBIDDEN", "Cannot create device link invite for another user.", nil)
 			return
 		}
 		targetUserID = &targetID
-		role = targetUser.Role
+		role = auth.User.Role
 	}
 
 	inv, rawToken, err := h.store.CreateInvite(r.Context(), store.CreateInviteInput{
@@ -101,6 +97,16 @@ func (h *AuthHandler) CreateInvite(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create invite.", nil)
 		return
+	}
+
+	if h.logger != nil {
+		h.logger.Info("audit_invite_created",
+			"invite_id", inv.ID,
+			"invite_type", inv.InviteType,
+			"role", inv.Role,
+			"created_by", auth.User.ID,
+			"request_id", RequestIDFromContext(r.Context()),
+		)
 	}
 
 	invitePayload := map[string]any{
@@ -122,7 +128,7 @@ func (h *AuthHandler) CreateInvite(w http.ResponseWriter, r *http.Request) {
 
 func (h *AuthHandler) ListInvites(w http.ResponseWriter, r *http.Request) {
 	auth, _ := AuthFromContext(r.Context())
-	invites, err := h.store.ListActiveInvites(r.Context(), auth.User.ID, auth.User.Role == "admin", time.Now())
+	invites, err := h.store.ListActiveInvites(r.Context(), auth.User.ID, false, time.Now())
 	if err != nil {
 		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list invites.", nil)
 		return
@@ -151,13 +157,13 @@ func (h *AuthHandler) DeleteInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := h.store.DeleteInvite(r.Context(), inviteID, auth.User.ID, auth.User.Role == "admin")
+	err := h.store.DeleteInvite(r.Context(), inviteID, auth.User.ID, false)
 	if errors.Is(err, store.ErrNotFound) {
-		WriteError(w, r, http.StatusNotFound, "NOT_FOUND", "Invite not found.", nil)
+		WriteError(w, r, http.StatusNotFound, "NOT_FOUND", "Resource not found.", nil)
 		return
 	}
 	if errors.Is(err, store.ErrForbidden) {
-		WriteError(w, r, http.StatusForbidden, "FORBIDDEN", "Not allowed to revoke this invite.", nil)
+		WriteError(w, r, http.StatusForbidden, "FORBIDDEN", "Access denied.", nil)
 		return
 	}
 	if err != nil {
@@ -177,8 +183,8 @@ type redeemInviteRequest struct {
 
 func (h *AuthHandler) RedeemInvite(w http.ResponseWriter, r *http.Request) {
 	var req redeemInviteRequest
-	if err := decodeJSONLoose(r, &req); err != nil {
-		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid JSON request body.", nil)
+	if err := decodeStrictJSON(w, r, &req, DefaultMaxBodyBytes); err != nil {
+		handleDecodeError(w, r, err)
 		return
 	}
 
@@ -189,7 +195,7 @@ func (h *AuthHandler) RedeemInvite(w http.ResponseWriter, r *http.Request) {
 		req.Platform = "android"
 	}
 
-	if req.InviteToken == "" {
+	if req.InviteToken == "" || len(req.InviteToken) > 256 {
 		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "invite_token is required.", nil)
 		return
 	}
@@ -201,6 +207,15 @@ func (h *AuthHandler) RedeemInvite(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "platform is too long.", nil)
 		return
 	}
+	if req.FCMToken != nil && len(*req.FCMToken) > 4096 {
+		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "fcm_token is too long.", nil)
+		return
+	}
+
+	ip := ""
+	if h.trusted != nil {
+		ip = h.trusted.ClientIP(r)
+	}
 
 	res, err := h.store.RedeemInvite(r.Context(), store.RedeemInviteInput{
 		InviteToken: req.InviteToken,
@@ -210,17 +225,35 @@ func (h *AuthHandler) RedeemInvite(w http.ResponseWriter, r *http.Request) {
 		FCMToken:    req.FCMToken,
 	}, time.Now())
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrInvalidInviteToken):
-			WriteError(w, r, http.StatusUnauthorized, "INVALID_INVITE_TOKEN", "Invite token is invalid, expired, or already redeemed.", nil)
-		case errors.Is(err, store.ErrValidation):
-			WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error(), nil)
-		case errors.Is(err, store.ErrUserDisabled):
-			WriteError(w, r, http.StatusForbidden, "USER_DISABLED", "Target user account is disabled.", nil)
-		default:
-			WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to redeem invite.", nil)
+		if errors.Is(err, store.ErrInvalidInviteToken) || errors.Is(err, store.ErrUserDisabled) {
+			if h.redeemLimiter != nil && ip != "" {
+				h.redeemLimiter.RecordFailure(ip, time.Now())
+			}
+			if h.logger != nil {
+				h.logger.Warn("audit_auth_failed", "client_ip", ip, "path", r.URL.Path, "reason", "invalid_invite_token", "request_id", RequestIDFromContext(r.Context()))
+			}
+			// Uniform message prevents account/invite enumeration
+			WriteError(w, r, http.StatusUnauthorized, "INVALID_INVITE_TOKEN", "Invite token is invalid or expired.", nil)
+			return
 		}
+		if errors.Is(err, store.ErrValidation) {
+			WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error(), nil)
+			return
+		}
+		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to redeem invite.", nil)
 		return
+	}
+
+	if h.redeemLimiter != nil && ip != "" {
+		h.redeemLimiter.ResetFailures(ip)
+	}
+	if h.logger != nil {
+		h.logger.Info("audit_device_registered",
+			"user_id", res.User.ID,
+			"device_id", res.Device.ID,
+			"platform", res.Device.Platform,
+			"request_id", RequestIDFromContext(r.Context()),
+		)
 	}
 
 	WriteJSON(w, http.StatusCreated, map[string]any{
@@ -238,11 +271,43 @@ func (h *AuthHandler) RedeemInvite(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// LogoutCurrentDevice revokes the token of the calling device.
+func (h *AuthHandler) LogoutCurrentDevice(w http.ResponseWriter, r *http.Request) {
+	auth, _ := AuthFromContext(r.Context())
+	if err := h.store.RevokeDevice(r.Context(), auth.User.ID, false, auth.Device.ID, time.Now()); err != nil {
+		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to log out device.", nil)
+		return
+	}
+	if h.logger != nil {
+		h.logger.Info("audit_device_revoked",
+			"device_id", auth.Device.ID,
+			"user_id", auth.User.ID,
+			"by", "self_logout",
+			"request_id", RequestIDFromContext(r.Context()),
+		)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// CreateWSTicket issues a short-lived single-use ticket for WebSocket authentication.
+func (h *AuthHandler) CreateWSTicket(w http.ResponseWriter, r *http.Request) {
+	auth, _ := AuthFromContext(r.Context())
+	ticket, expiresAt, err := h.store.CreateWSTicket(r.Context(), auth.User.ID, auth.Device.ID, 30*time.Second, time.Now())
+	if err != nil {
+		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create WebSocket ticket.", nil)
+		return
+	}
+	WriteJSON(w, http.StatusCreated, map[string]any{
+		"ticket":     ticket,
+		"expires_at": store.FormatTime(expiresAt),
+	})
+}
+
 func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	auth, _ := AuthFromContext(r.Context())
-	members, err := h.store.ListMembers(r.Context(), true)
+	members, err := h.store.ListMembersForUser(r.Context(), auth.User.ID, true)
 	if err != nil {
-		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to load household members.", nil)
+		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to load members.", nil)
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]any{
@@ -263,7 +328,7 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 
 func (h *AuthHandler) ListDevices(w http.ResponseWriter, r *http.Request) {
 	auth, _ := AuthFromContext(r.Context())
-	devices, err := h.store.ListDevices(r.Context(), auth.User.ID, auth.User.Role == "admin")
+	devices, err := h.store.ListDevices(r.Context(), auth.User.ID)
 	if err != nil {
 		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list devices.", nil)
 		return
@@ -294,8 +359,8 @@ type setFCMTokenRequest struct {
 func (h *AuthHandler) PutFCMToken(w http.ResponseWriter, r *http.Request) {
 	auth, _ := AuthFromContext(r.Context())
 	var req setFCMTokenRequest
-	if err := decodeJSONLoose(r, &req); err != nil {
-		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid JSON request body.", nil)
+	if err := decodeStrictJSON(w, r, &req, DefaultMaxBodyBytes); err != nil {
+		handleDecodeError(w, r, err)
 		return
 	}
 	req.FCMToken = strings.TrimSpace(req.FCMToken)
@@ -330,18 +395,26 @@ func (h *AuthHandler) RevokeDevice(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "device_id must be a valid UUID.", nil)
 		return
 	}
-	err := h.store.RevokeDevice(r.Context(), auth.User.ID, auth.User.Role == "admin", deviceID, time.Now())
+	err := h.store.RevokeDevice(r.Context(), auth.User.ID, false, deviceID, time.Now())
 	if errors.Is(err, store.ErrNotFound) {
-		WriteError(w, r, http.StatusNotFound, "NOT_FOUND", "Device not found.", nil)
+		WriteError(w, r, http.StatusNotFound, "NOT_FOUND", "Resource not found.", nil)
 		return
 	}
 	if errors.Is(err, store.ErrForbidden) {
-		WriteError(w, r, http.StatusForbidden, "FORBIDDEN", "Not allowed to revoke this device.", nil)
+		WriteError(w, r, http.StatusForbidden, "FORBIDDEN", "Access denied.", nil)
 		return
 	}
 	if err != nil {
 		WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to revoke device.", nil)
 		return
+	}
+	if h.logger != nil {
+		h.logger.Info("audit_device_revoked",
+			"device_id", deviceID,
+			"user_id", auth.User.ID,
+			"by", "user_action",
+			"request_id", RequestIDFromContext(r.Context()),
+		)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

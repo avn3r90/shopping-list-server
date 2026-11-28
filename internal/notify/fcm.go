@@ -70,7 +70,8 @@ type FCMNotifierConfig struct {
 	Logger     *slog.Logger
 }
 
-// FCMNotifier batches version updates over a short debounce window and sends data-only FCM pushes.
+// FCMNotifier batches version updates over a short debounce window and sends data-only FCM pushes
+// containing only sync signal metadata (list_ids, version, origin_device_ids) — never list/item contents.
 type FCMNotifier struct {
 	store      *store.Store
 	sender     FCMSender
@@ -90,6 +91,7 @@ type FCMNotifier struct {
 type fcmBatch struct {
 	version   int64
 	originDev map[string]struct{}
+	listIDs   map[string]struct{}
 }
 
 func NewFCMNotifier(cfg FCMNotifierConfig) *FCMNotifier {
@@ -114,7 +116,7 @@ func NewFCMNotifier(cfg FCMNotifierConfig) *FCMNotifier {
 }
 
 // NotifyChange implements sync.ChangeObserver, coalescing changes into a single push per window.
-func (n *FCMNotifier) NotifyChange(version int64, originDeviceID string, _ []string) {
+func (n *FCMNotifier) NotifyChange(version int64, originDeviceID string, listIDs []string) {
 	if n.sender == nil {
 		return
 	}
@@ -129,6 +131,7 @@ func (n *FCMNotifier) NotifyChange(version int64, originDeviceID string, _ []str
 		n.pending = &fcmBatch{
 			version:   version,
 			originDev: make(map[string]struct{}),
+			listIDs:   make(map[string]struct{}),
 		}
 		n.timer = time.AfterFunc(n.window, n.flush)
 	}
@@ -137,6 +140,11 @@ func (n *FCMNotifier) NotifyChange(version int64, originDeviceID string, _ []str
 	}
 	if originDeviceID != "" {
 		n.pending.originDev[originDeviceID] = struct{}{}
+	}
+	for _, id := range listIDs {
+		if id != "" {
+			n.pending.listIDs[id] = struct{}{}
+		}
 	}
 }
 
@@ -158,6 +166,22 @@ func (n *FCMNotifier) flush() {
 	}
 	sort.Strings(origins)
 
+	listIDs := make([]string, 0, len(batch.listIDs))
+	for id := range batch.listIDs {
+		listIDs = append(listIDs, id)
+	}
+	sort.Strings(listIDs)
+
+	if len(listIDs) == 0 {
+		return
+	}
+
+	allowedUsers, err := n.store.ListAuthorizedUserIDsForLists(n.ctx, listIDs)
+	if err != nil {
+		n.logger.Error("fcm_authorize_users_failed", "err", err)
+		return
+	}
+
 	soleAuthor := ""
 	if len(origins) == 1 {
 		soleAuthor = origins[0]
@@ -172,10 +196,14 @@ func (n *FCMNotifier) flush() {
 	ttl := 24 * time.Hour
 	serverTime := store.FormatTime(time.Now())
 	originList := strings.Join(origins, ",")
+	listIDCSV := strings.Join(listIDs, ",")
 	verStr := strconv.FormatInt(batch.version, 10)
 
 	for _, dev := range devices {
 		if dev.FCMToken == nil || *dev.FCMToken == "" {
+			continue
+		}
+		if !allowedUsers[dev.UserID] {
 			continue
 		}
 		if soleAuthor != "" && dev.ID == soleAuthor {
@@ -195,6 +223,7 @@ func (n *FCMNotifier) flush() {
 			Data: map[string]string{
 				"type":              "sync_available",
 				"version":           verStr,
+				"list_ids":          listIDCSV,
 				"origin_device_ids": originList,
 				"server_time":       serverTime,
 			},

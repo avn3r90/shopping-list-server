@@ -84,11 +84,55 @@ docker compose exec server /usr/local/bin/server invite create --type new_user -
 # Utwórz zaproszenie do podpięcia kolejnego urządzenia istniejącego użytkownika
 docker compose exec server /usr/local/bin/server invite create --type link_device --user-id <USER_UUID>
 
-# Lista aktywnych zaproszeń
+# Lista aktywnych zaproszeń / unieważnienie zaproszenia
 docker compose exec server /usr/local/bin/server invite list
-
-# Unieważnienie zaproszenia
 docker compose exec server /usr/local/bin/server invite revoke <INVITE_UUID>
+
+# Lista urządzeń (z datą ostatniego użycia) / unieważnienie urządzenia
+docker compose exec server /usr/local/bin/server device list
+docker compose exec server /usr/local/bin/server device revoke <DEVICE_UUID>
+
+# Lista użytkowników / zablokowanie konta i odcięcie wszystkich urządzeń
+docker compose exec server /usr/local/bin/server user list
+docker compose exec server /usr/local/bin/server user disable <USER_UUID>
+
+# Udostępnienie listy innemu użytkownikowi
+docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <USER_UUID>
+```
+
+## Kopia zapasowa i odtwarzanie SQLite
+
+Baza działa w trybie WAL z uprawnieniami `0600`. Bezpieczny backup wykonuje skrypt [scripts/backup.sh](./scripts/backup.sh):
+
+```bash
+DB_PATH=./data/shoplist.db BACKUP_DIR=./backups ./scripts/backup.sh
+```
+
+Dla kontenera Docker (zatrzymaj zapisy na czas odtwarzania):
+
+```bash
+# Kopia z wolumenu Dockera:
+docker compose exec -T server sh -c 'cat /data/shoplist.db' > shoplist-snapshot.db # lub użyj sqlite3 .backup na hoście
+
+# Odtwarzanie z kopii zapasowej:
+docker compose stop server
+docker compose run --rm --no-deps -v "$(pwd)/backups:/backups:ro" --entrypoint sh server \
+  -c 'cp /backups/shoplist-YYYYMMDDTHHMMSSZ.db /data/shoplist.db && rm -f /data/shoplist.db-wal /data/shoplist.db-shm && chmod 600 /data/shoplist.db'
+docker compose start server
+```
+
+## Bezpieczeństwo i weryfikacja CI
+
+Model zagrożeń oraz lista kontrolna po wdrożeniu znajdują się w [SECURITY.md](./SECURITY.md).
+
+```bash
+# Pełna weryfikacja (go vet + testy + skan podatności govulncheck):
+./scripts/verify.sh
+
+# Lub ręcznie:
+go vet ./...
+go test -v -count=1 ./...
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 ```
 
 ## Konfiguracja Firebase (FCM)
@@ -133,8 +177,11 @@ go run ./cmd/server serve --addr :8080 --db ./data/shoplist.db
 | Zmienna | Domyślna wartość | Opis |
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` | Adres nasłuchiwania HTTP/WS |
-| `DB_PATH` | `./data/shoplist.db` | Ścieżka do pliku bazy SQLite |
+| `DB_PATH` | `./data/shoplist.db` | Ścieżka do pliku bazy SQLite (prawa `0600`) |
+| `TRUSTED_PROXIES` | *(puste)* | Lista CIDR/IP zaufanych proxy dla `X-Forwarded-For` |
+| `RECIPE_ALLOWED_DOMAINS` | `jadlonomia.com,...` | Dozwolone domeny importu przepisów (tylko HTTPS) |
+| `WS_ALLOWED_ORIGINS` | *(puste)* | Dozwolone nagłówki `Origin` dla `/api/v1/ws` |
 | `FCM_DEBOUNCE_WINDOW` | `7s` | Okno grupowania zmian przed wysłaniem pusha FCM |
-| `FIREBASE_CREDENTIALS_FILE` | *(puste)* | Ścieżka do JSON klucza konta usługi Firebase |
+| `FIREBASE_CREDENTIALS_FILE` | *(puste)* | Ścieżka do JSON klucza konta usługi Firebase (`:ro`) |
 | `FIREBASE_CREDENTIALS_JSON` | *(puste)* | Zawartość JSON klucza konta usługi Firebase |
 | `GOOGLE_APPLICATION_CREDENTIALS` | *(puste)* | Standardowa zmienna GCP ADC (fallback) |

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	stdsync "sync"
@@ -38,6 +39,16 @@ func AuthFromContext(ctx context.Context) (AuthContext, bool) {
 	return v, ok
 }
 
+// SecurityHeadersMiddleware sets defensive headers on all API responses (no CORS).
+func SecurityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // RequestIDMiddleware attaches a unique request_id to every request context and X-Request-Id header.
 func RequestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -48,7 +59,7 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// LoggingMiddleware logs HTTP requests (excluding raw secrets).
+// LoggingMiddleware logs HTTP requests using path only (never query params, tokens, or auth headers).
 func LoggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -78,36 +89,39 @@ func (s *statusWriter) Unwrap() http.ResponseWriter {
 	return s.ResponseWriter
 }
 
-// RequireAuth validates the Bearer device_token and injects AuthContext.
-func RequireAuth(st *store.Store, next http.Handler) http.Handler {
+// RequireAuth validates Bearer device_token in Authorization header and injects AuthContext.
+func RequireAuth(st *store.Store, logger *slog.Logger, trusted *TrustedProxies, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
 		if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
-			WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Missing or invalid Authorization header.", nil)
+			WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication failed.", nil)
 			return
 		}
 		token := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 		if token == "" {
-			WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Missing Bearer token.", nil)
+			WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication failed.", nil)
 			return
 		}
 
 		user, device, err := st.AuthenticateDevice(r.Context(), token)
 		if err != nil {
+			ip := trusted.ClientIP(r)
+			if logger != nil {
+				logger.Warn("audit_auth_failed", "client_ip", ip, "path", r.URL.Path, "reason", err.Error(), "request_id", RequestIDFromContext(r.Context()))
+			}
 			switch {
 			case errors.Is(err, store.ErrTokenRevoked):
 				WriteError(w, r, http.StatusUnauthorized, "TOKEN_REVOKED", "Device token has been revoked.", nil)
 			case errors.Is(err, store.ErrUserDisabled):
 				WriteError(w, r, http.StatusForbidden, "USER_DISABLED", "User account is disabled.", nil)
 			case errors.Is(err, store.ErrUnauthorized):
-				WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid device token.", nil)
+				WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication failed.", nil)
 			default:
 				WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Authentication failed.", nil)
 			}
 			return
 		}
 
-		// Update last_seen_at if stale by > 30s to keep writes light.
 		if device.LastSeenAt == nil || time.Since(*device.LastSeenAt) > 30*time.Second {
 			_ = st.TouchDeviceLastSeen(r.Context(), device.ID, time.Now())
 		}
@@ -117,45 +131,177 @@ func RequireAuth(st *store.Store, next http.Handler) http.Handler {
 	})
 }
 
-// RateLimiter implements a simple per-key sliding window rate limiter.
-type RateLimiter struct {
-	mu      stdsync.Mutex
-	window  time.Duration
-	maxReqs int
-	hits    map[string][]time.Time
+// TrustedProxies parses CIDR/IP allowlist for X-Forwarded-For trust.
+// Empty list ignores X-Forwarded-For and always returns RemoteAddr IP.
+type TrustedProxies struct {
+	prefixes []netip.Prefix
 }
 
-func NewRateLimiter(maxReqs int, window time.Duration) *RateLimiter {
-	return &RateLimiter{
-		window:  window,
-		maxReqs: maxReqs,
-		hits:    make(map[string][]time.Time),
+func ParseTrustedProxies(raw string) *TrustedProxies {
+	tp := &TrustedProxies{}
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(s); err == nil {
+			tp.prefixes = append(tp.prefixes, pfx)
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			bits := 32
+			if addr.Is6() {
+				bits = 128
+			}
+			tp.prefixes = append(tp.prefixes, netip.PrefixFrom(addr, bits))
+		}
 	}
+	return tp
+}
+
+func (tp *TrustedProxies) isTrusted(addr netip.Addr) bool {
+	if tp == nil || len(tp.prefixes) == 0 {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, pfx := range tp.prefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClientIP extracts client IP from RemoteAddr, trusting X-Forwarded-For only if RemoteAddr is in TrustedProxies.
+func (tp *TrustedProxies) ClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peerAddr, parseErr := netip.ParseAddr(strings.TrimSpace(host))
+	if parseErr == nil && tp.isTrusted(peerAddr) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			// Walk right-to-left skipping trusted proxies to find the first untrusted client IP.
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if addr, err := netip.ParseAddr(cand); err == nil {
+					if !tp.isTrusted(addr) {
+						return addr.Unmap().String()
+					}
+				}
+			}
+		}
+	}
+	if parseErr == nil {
+		return peerAddr.Unmap().String()
+	}
+	return host
+}
+
+// RateLimiter implements a token-bucket rate limiter with optional failure lockout.
+type RateLimiter struct {
+	mu           stdsync.Mutex
+	capacity     float64
+	refillPerSec float64
+	buckets      map[string]*tokenBucket
+	failures     map[string]*failureState
+	maxFailures  int
+	lockoutDur   time.Duration
+}
+
+type tokenBucket struct {
+	tokens   float64
+	lastTime time.Time
+}
+
+type failureState struct {
+	count        int
+	windowStart  time.Time
+	blockedUntil time.Time
+}
+
+// NewRateLimiter creates a token-bucket limiter allowing capacity burst and window refill.
+func NewRateLimiter(maxReqs int, window time.Duration) *RateLimiter {
+	if maxReqs < 1 {
+		maxReqs = 1
+	}
+	if window <= 0 {
+		window = time.Minute
+	}
+	return &RateLimiter{
+		capacity:     float64(maxReqs),
+		refillPerSec: float64(maxReqs) / window.Seconds(),
+		buckets:      make(map[string]*tokenBucket),
+		failures:     make(map[string]*failureState),
+	}
+}
+
+// WithFailureLockout configures temporary lockout after repeated auth/invite failures.
+func (rl *RateLimiter) WithFailureLockout(maxFailures int, lockout time.Duration) *RateLimiter {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.maxFailures = maxFailures
+	rl.lockoutDur = lockout
+	return rl
 }
 
 func (rl *RateLimiter) Allow(key string, now time.Time) (bool, time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	cutoff := now.Add(-rl.window)
-	prev := rl.hits[key]
-	kept := prev[:0]
-	for _, t := range prev {
-		if t.After(cutoff) {
-			kept = append(kept, t)
+	if fs, ok := rl.failures[key]; ok && now.Before(fs.blockedUntil) {
+		return false, fs.blockedUntil.Sub(now)
+	}
+
+	b, ok := rl.buckets[key]
+	if !ok {
+		b = &tokenBucket{tokens: rl.capacity, lastTime: now}
+		rl.buckets[key] = b
+	} else {
+		elapsed := now.Sub(b.lastTime).Seconds()
+		if elapsed > 0 {
+			b.tokens += elapsed * rl.refillPerSec
+			if b.tokens > rl.capacity {
+				b.tokens = rl.capacity
+			}
+			b.lastTime = now
 		}
 	}
-	if len(kept) >= rl.maxReqs {
-		rl.hits[key] = kept
-		retryAfter := kept[0].Add(rl.window).Sub(now)
-		if retryAfter < time.Second {
-			retryAfter = time.Second
+
+	if b.tokens < 1.0 {
+		needed := (1.0 - b.tokens) / rl.refillPerSec
+		wait := time.Duration(needed * float64(time.Second))
+		if wait < time.Second {
+			wait = time.Second
 		}
-		return false, retryAfter
+		return false, wait
 	}
-	kept = append(kept, now)
-	rl.hits[key] = kept
+	b.tokens -= 1.0
 	return true, 0
+}
+
+func (rl *RateLimiter) RecordFailure(key string, now time.Time) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if rl.maxFailures <= 0 {
+		return
+	}
+	fs, ok := rl.failures[key]
+	if !ok || now.Sub(fs.windowStart) > rl.lockoutDur {
+		fs = &failureState{count: 0, windowStart: now}
+		rl.failures[key] = fs
+	}
+	fs.count++
+	if fs.count >= rl.maxFailures {
+		fs.blockedUntil = now.Add(rl.lockoutDur)
+	}
+}
+
+func (rl *RateLimiter) ResetFailures(key string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	delete(rl.failures, key)
 }
 
 func (rl *RateLimiter) Middleware(keyFunc func(*http.Request) string, next http.Handler) http.Handler {
@@ -173,18 +319,4 @@ func (rl *RateLimiter) Middleware(keyFunc func(*http.Request) string, next http.
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func ClientIPKey(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if p := strings.TrimSpace(parts[0]); p != "" {
-			return p
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
 }

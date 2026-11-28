@@ -17,7 +17,7 @@ import (
 	"shoplist-server/internal/sync"
 )
 
-func setupWSServer(t *testing.T, pingInterval, pongTimeout, debounce time.Duration) (*store.Store, *notify.WSHub, *httptest.Server, string, string) {
+func setupWSServer(t *testing.T, pingInterval, pongTimeout, debounce time.Duration) (*store.Store, *notify.WSHub, *httptest.Server, store.User, store.User, string, string) {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -29,6 +29,7 @@ func setupWSServer(t *testing.T, pingInterval, pongTimeout, debounce time.Durati
 		PingInterval: pingInterval,
 		PongTimeout:  pongTimeout,
 		Debounce:     debounce,
+		Authorizer:   st,
 	})
 	t.Cleanup(hub.Close)
 
@@ -37,10 +38,8 @@ func setupWSServer(t *testing.T, pingInterval, pongTimeout, debounce time.Durati
 		Store:         st,
 		SyncService:   syncSvc,
 		RedeemLimiter: api.NewRateLimiter(100, time.Minute),
-		WSHandler: func(w http.ResponseWriter, r *http.Request) {
-			auth, _ := api.AuthFromContext(r.Context())
-			hub.ServeConn(w, r, auth.User.ID, auth.Device.ID)
-		},
+		TicketLimiter: api.NewRateLimiter(100, time.Minute),
+		WSHandler:     hub.ServeConn,
 	})
 	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)
@@ -65,67 +64,29 @@ func setupWSServer(t *testing.T, pingInterval, pongTimeout, debounce time.Durati
 	if err != nil {
 		t.Fatal(err)
 	}
-	return st, hub, srv, r1.DeviceToken, r2.DeviceToken
+	return st, hub, srv, r1.User, r2.User, r1.DeviceToken, r2.DeviceToken
 }
 
 func wsURL(srv *httptest.Server) string {
 	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws"
 }
 
-func TestWSHubBroadcastAndAuthorExclusion(t *testing.T) {
-	st, hub, srv, tok1, tok2 := setupWSServer(t, 30*time.Second, 15*time.Second, 20*time.Millisecond)
-	_ = st
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Unauthorized WS should fail handshake with 401.
-	_, resp, err := websocket.Dial(ctx, wsURL(srv), nil)
-	if err == nil || (resp != nil && resp.StatusCode != http.StatusUnauthorized) {
-		t.Fatalf("expected 401 on unauthenticated WS, got err=%v resp=%v", err, resp)
-	}
-
-	c1, _, err := websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok1}},
-	})
-	if err != nil {
-		t.Fatalf("dial c1: %v", err)
-	}
-	defer func() { _ = c1.Close(websocket.StatusNormalClosure, "done") }()
-
-	c2, _, err := websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok2}},
-	})
-	if err != nil {
-		t.Fatalf("dial c2: %v", err)
-	}
-	defer func() { _ = c2.Close(websocket.StatusNormalClosure, "done") }()
-
-	// Wait briefly for hub registration.
-	deadline := time.Now().Add(time.Second)
-	for hub.ConnectedCount() < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if hub.ConnectedCount() != 2 {
-		t.Fatalf("expected 2 connected WS clients, got %d", hub.ConnectedCount())
-	}
-
-	// Device 1 submits a mutation via HTTP POST /changes.
-	listID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+func postChangesHTTP(t *testing.T, srvURL, token, listID, mutID, name string) {
+	t.Helper()
 	mutBody := map[string]any{
 		"mutations": []map[string]any{
 			{
-				"mutation_id": "11111111-1111-4111-8111-111111111111",
+				"mutation_id": mutID,
 				"type":        "list_upsert",
 				"entity_id":   listID,
 				"updated_at":  store.FormatTime(time.Now().UTC()),
-				"payload":     map[string]any{"name": "Zakupy", "sort_order": 0},
+				"payload":     map[string]any{"name": name, "sort_order": 0},
 			},
 		},
 	}
 	rawBody, _ := json.Marshal(mutBody)
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/changes", strings.NewReader(string(rawBody)))
-	req.Header.Set("Authorization", "Bearer "+tok1)
+	req, _ := http.NewRequest(http.MethodPost, srvURL+"/api/v1/changes", strings.NewReader(string(rawBody)))
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	httpResp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -135,22 +96,124 @@ func TestWSHubBroadcastAndAuthorExclusion(t *testing.T) {
 	if httpResp.StatusCode != http.StatusOK {
 		t.Fatalf("changes status %d", httpResp.StatusCode)
 	}
+}
 
-	// Client 2 MUST receive sync_available.
-	_, msgBytes, err := c2.Read(ctx)
-	if err != nil {
-		t.Fatalf("c2 read: %v", err)
+func TestWSHubBroadcastIDORAndAuthorExclusion(t *testing.T) {
+	st, hub, srv, u1, u2, tok1, tok2 := setupWSServer(t, 30*time.Second, 15*time.Second, 20*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Unauthorized WS fails with 401.
+	_, resp, err := websocket.Dial(ctx, wsURL(srv), nil)
+	if err == nil || (resp != nil && resp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected 401 on unauthenticated WS, got err=%v resp=%v", err, resp)
 	}
-	var msg notify.SyncAvailableMessage
-	if err := json.Unmarshal(msgBytes, &msg); err != nil {
+
+	// Token in query string is strictly rejected.
+	_, resp, err = websocket.Dial(ctx, wsURL(srv)+"?token="+tok1, nil)
+	if err == nil || (resp != nil && resp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected 401 when token passed in query string, got err=%v resp=%v", err, resp)
+	}
+
+	// Foreign Origin header is rejected with 403.
+	_, resp, err = websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + tok1},
+			"Origin":        []string{"https://evil.example.com"},
+		},
+	})
+	if err == nil || (resp != nil && resp.StatusCode != http.StatusForbidden) {
+		t.Fatalf("expected 403 on foreign Origin, got err=%v resp=%v", err, resp)
+	}
+
+	// Connect c1 via Authorization header and c2 via single-use POST /ws-ticket.
+	c1, _, err := websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok1}},
+	})
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer func() { _ = c1.Close(websocket.StatusNormalClosure, "done") }()
+
+	tReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/ws-ticket", nil)
+	tReq.Header.Set("Authorization", "Bearer "+tok2)
+	tResp, err := http.DefaultClient.Do(tReq)
+	if err != nil || tResp.StatusCode != http.StatusCreated {
+		t.Fatalf("ws-ticket failed: %v %v", err, tResp)
+	}
+	var ticketOut struct {
+		Ticket string `json:"ticket"`
+	}
+	_ = json.NewDecoder(tResp.Body).Decode(&ticketOut)
+	_ = tResp.Body.Close()
+
+	c2, _, err := websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-WS-Ticket": []string{ticketOut.Ticket}},
+	})
+	if err != nil {
+		t.Fatalf("dial c2 via ticket: %v", err)
+	}
+	defer func() { _ = c2.Close(websocket.StatusNormalClosure, "done") }()
+
+	// Reusing the same single-use ticket must fail.
+	_, resp, err = websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-WS-Ticket": []string{ticketOut.Ticket}},
+	})
+	if err == nil || (resp != nil && resp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected 401 on ws-ticket reuse, got err=%v resp=%v", err, resp)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for hub.ConnectedCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	c2Msgs := make(chan notify.SyncAvailableMessage, 4)
+	go func() {
+		for {
+			_, msgBytes, err := c2.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m notify.SyncAvailableMessage
+			if json.Unmarshal(msgBytes, &m) == nil {
+				c2Msgs <- m
+			}
+		}
+	}()
+
+	// 1. User 1 creates a PRIVATE list -> User 2 MUST NOT receive WS notification (IDOR protection).
+	privateListID := "10000000-0000-4000-8000-000000000001"
+	postChangesHTTP(t, srv.URL, tok1, privateListID, "11111111-1111-4111-8111-111111111111", "Prywatna")
+
+	select {
+	case m := <-c2Msgs:
+		t.Fatalf("IDOR: c2 should not receive WS signal for u1's private list, got %+v", m)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 2. User 1 creates a shared list, debounce window flushes before u2 is added, then u2 is added and subsequent edit notifies c2.
+	sharedListID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	postChangesHTTP(t, srv.URL, tok1, sharedListID, "22222222-2222-4222-8222-222222222222", "Wspólna")
+	time.Sleep(60 * time.Millisecond)
+	if err := st.AddListMember(ctx, sharedListID, u1.ID, u2.ID, false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if msg.Type != "sync_available" || msg.Version != 1 || len(msg.OriginDeviceIDs) != 1 {
+	postChangesHTTP(t, srv.URL, tok1, sharedListID, "33333333-3333-4333-8333-333333333333", "Wspólna 2")
+
+	var msg notify.SyncAvailableMessage
+	select {
+	case msg = <-c2Msgs:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for c2 sync_available")
+	}
+	if msg.Type != "sync_available" || msg.Version != 3 || len(msg.OriginDeviceIDs) != 1 {
 		t.Fatalf("unexpected ws msg: %+v", msg)
 	}
 
 	// Client 1 (sole author) MUST NOT receive sync_available.
-	c1Ctx, c1Cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	c1Ctx, c1Cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer c1Cancel()
 	if _, data, err := c1.Read(c1Ctx); err == nil {
 		t.Fatalf("expected c1 (author) not to receive msg, got %s", string(data))
@@ -158,7 +221,7 @@ func TestWSHubBroadcastAndAuthorExclusion(t *testing.T) {
 }
 
 func TestWSHubPingPongAndCleanClose(t *testing.T) {
-	_, hub, srv, tok1, _ := setupWSServer(t, 40*time.Millisecond, 100*time.Millisecond, 0)
+	_, hub, srv, _, _, tok1, _ := setupWSServer(t, 40*time.Millisecond, 100*time.Millisecond, 0)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -169,7 +232,6 @@ func TestWSHubPingPongAndCleanClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// coder/websocket client responds to Ping automatically while Read is running.
 	readCtx, readCancel := context.WithCancel(ctx)
 	errCh := make(chan error, 1)
 	go func() {
@@ -177,13 +239,11 @@ func TestWSHubPingPongAndCleanClose(t *testing.T) {
 		errCh <- err
 	}()
 
-	// Survive multiple ping intervals (~160ms > 40ms*3).
 	time.Sleep(160 * time.Millisecond)
 	if hub.ConnectedCount() != 1 {
 		t.Fatalf("expected connection to stay alive via ping/pong, got %d", hub.ConnectedCount())
 	}
 
-	// Cleanly close client -> hub unregisters.
 	readCancel()
 	_ = c1.Close(websocket.StatusNormalClosure, "bye")
 	<-errCh

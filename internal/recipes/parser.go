@@ -74,6 +74,15 @@ var (
 	approxPrefixRe    = regexp.MustCompile(`(?i)^(?:ok\.?|około|mniej więcej)\s+`)
 )
 
+const (
+	MaxParsedIngredients = 150
+	MaxTitleRunes        = 200
+	MaxIngNameRunes      = 160
+	MaxIngNoteRunes      = 200
+	MaxIngUnitRunes      = 40
+	MaxIngGroupRunes     = 80
+)
+
 // ParseHTML extracts RecipeImport from HTML using JSON-LD first, falling back to HTML selectors.
 func ParseHTML(r io.Reader, sourceURL, sourceSite string) (*RecipeImport, error) {
 	doc, err := goquery.NewDocumentFromReader(r)
@@ -82,12 +91,43 @@ func ParseHTML(r io.Reader, sourceURL, sourceSite string) (*RecipeImport, error)
 	}
 
 	if rec := parseFromJSONLD(doc, sourceURL, sourceSite); rec != nil {
-		return rec, nil
+		return clampRecipeLimits(rec), nil
 	}
 	if rec := parseFromHTMLBlocks(doc, sourceURL, sourceSite); rec != nil {
-		return rec, nil
+		return clampRecipeLimits(rec), nil
 	}
 	return nil, fmt.Errorf("%w: could not locate recipe title or ingredients", ErrRecipeParseFailed)
+}
+
+func clampRecipeLimits(rec *RecipeImport) *RecipeImport {
+	rec.Title = truncateRunes(rec.Title, MaxTitleRunes)
+	if len(rec.Ingredients) > MaxParsedIngredients {
+		rec.Ingredients = rec.Ingredients[:MaxParsedIngredients]
+	}
+	for i := range rec.Ingredients {
+		rec.Ingredients[i].Name = truncateRunes(rec.Ingredients[i].Name, MaxIngNameRunes)
+		if rec.Ingredients[i].Note != nil {
+			v := truncateRunes(*rec.Ingredients[i].Note, MaxIngNoteRunes)
+			rec.Ingredients[i].Note = &v
+		}
+		if rec.Ingredients[i].Unit != nil {
+			v := truncateRunes(*rec.Ingredients[i].Unit, MaxIngUnitRunes)
+			rec.Ingredients[i].Unit = &v
+		}
+		if rec.Ingredients[i].Group != nil {
+			v := truncateRunes(*rec.Ingredients[i].Group, MaxIngGroupRunes)
+			rec.Ingredients[i].Group = &v
+		}
+	}
+	return rec
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
 }
 
 func parseFromJSONLD(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {

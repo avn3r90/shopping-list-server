@@ -4,24 +4,47 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    mem_limit: 128m
+    cpus: 0.5
     environment:
       LISTEN_ADDR: ":8080"
       DB_PATH: "/data/shoplist.db"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}"
+      RECIPE_ALLOWED_DOMAINS: "${RECIPE_ALLOWED_DOMAINS:-jadlonomia.com,www.jadlonomia.com,aniagotuje.pl,www.aniagotuje.pl}"
+      WS_ALLOWED_ORIGINS: "${WS_ALLOWED_ORIGINS:-}"
       FCM_DEBOUNCE_WINDOW: "${FCM_DEBOUNCE_WINDOW:-7s}"
       FIREBASE_CREDENTIALS_FILE: "${FIREBASE_CREDENTIALS_FILE:-}"
       FIREBASE_CREDENTIALS_JSON: "${FIREBASE_CREDENTIALS_JSON:-}"
     volumes:
       - shoplist_data:/data
-      # Opcjonalnie zamontuj plik konta usługi Firebase:
+      # Opcjonalnie zamontuj plik konta usługi Firebase jako read-only:
       # - ./firebase-service-account.json:/secrets/firebase.json:ro
+    # Port NIE jest publikowany na hosta — dostęp wyłącznie z sieci wewnętrznej przez Caddy
     expose:
       - "8080"
+    networks:
+      - backend_net
 
   caddy:
-    image: caddy:alpine
+    image: caddy:2.9-alpine
     restart: unless-stopped
     depends_on:
       - server
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.5
     ports:
       - "80:80"
       - "443:443"
@@ -32,6 +55,14 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    networks:
+      - backend_net
+      - public_net
+
+networks:
+  backend_net:
+    internal: true
+  public_net:
 
 volumes:
   shoplist_data:

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,15 +31,22 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) > 0 && (args[0] == "version" || args[0] == "--version" || args[0] == "-v") {
-		fmt.Printf("shoplist-server %s\n", Version)
-		return nil
-	}
-	if len(args) > 0 && args[0] == "invite" {
-		return runInviteCLI(args[1:])
-	}
-	if len(args) > 0 && args[0] == "serve" {
-		args = args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "version", "--version", "-v":
+			fmt.Printf("shoplist-server %s\n", Version)
+			return nil
+		case "invite":
+			return runInviteCLI(args[1:])
+		case "device":
+			return runDeviceCLI(args[1:])
+		case "user":
+			return runUserCLI(args[1:])
+		case "list":
+			return runListCLI(args[1:])
+		case "serve":
+			args = args[1:]
+		}
 	}
 	return runServe(args)
 }
@@ -53,12 +61,22 @@ func defaultDBPath() string {
 func openStore(dbPath string) (*store.Store, error) {
 	if dbPath != ":memory:" {
 		if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("create db dir: %w", err)
 			}
 		}
 	}
 	return store.Open(dbPath)
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func runServe(args []string) error {
@@ -77,7 +95,9 @@ func runServe(args []string) error {
 	defer func() { _ = st.Close() }()
 
 	wsHub := notify.NewWSHub(notify.WSHubConfig{
-		Logger: logger,
+		Authorizer:     st,
+		AllowedOrigins: splitCSV(os.Getenv("WS_ALLOWED_ORIGINS")),
+		Logger:         logger,
 	})
 	defer wsHub.Close()
 
@@ -88,30 +108,32 @@ func runServe(args []string) error {
 		syncSvc.AddObserver(fcmNotifier)
 	}
 
-	recipeHandler := api.NewRecipeHandler(recipes.NewFetcher(), syncSvc)
+	recipeHandler := api.NewRecipeHandler(recipes.NewFetcher(), syncSvc, logger)
+	trustedProxies := api.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
 
 	router := api.NewRouter(api.RouterDeps{
-		Store:       st,
-		SyncService: syncSvc,
-		Logger:      logger,
-		WSHandler: func(w http.ResponseWriter, r *http.Request) {
-			auth, _ := api.AuthFromContext(r.Context())
-			wsHub.ServeConn(w, r, auth.User.ID, auth.Device.ID)
-		},
-		RecipeImport:    recipeHandler.ImportRecipe,
+		Store:          st,
+		SyncService:    syncSvc,
+		Logger:         logger,
+		TrustedProxies: trustedProxies,
+		WSHandler:      wsHub.ServeConn,
+		RecipeImport:   recipeHandler.ImportRecipe,
 		ItemsFromRecipe: recipeHandler.AddItemsFromRecipe,
 	})
 
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           router,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server_starting", "addr", *addr, "db", *dbPath)
+		logger.Info("server_starting", "version", Version, "addr", *addr, "db", *dbPath)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -144,7 +166,7 @@ func runInviteCLI(args []string) error {
 		fs := flag.NewFlagSet("invite create", flag.ContinueOnError)
 		dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
 		invType := fs.String("type", "new_user", "Invite type: new_user or link_device")
-		role := fs.String("role", "", "Role for new_user: admin or member (defaults to admin if no users exist, else member)")
+		role := fs.String("role", "", "Role for new_user: admin or member")
 		userID := fs.String("user-id", "", "Target user UUID for link_device")
 		ttl := fs.Duration("ttl", 24*time.Hour, "Invite TTL (e.g. 24h)")
 		if err := fs.Parse(rest); err != nil {
@@ -262,6 +284,162 @@ func runInviteCLI(args []string) error {
 	default:
 		return fmt.Errorf("unknown invite subcommand %q", sub)
 	}
+}
+
+func runDeviceCLI(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: server device <list|revoke> [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("device list", flag.ContinueOnError)
+		dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := openStore(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		devices, err := st.ListAllDevices(context.Background())
+		if err != nil {
+			return err
+		}
+		if len(devices) == 0 {
+			fmt.Println("No devices registered.")
+			return nil
+		}
+		for _, d := range devices {
+			lastSeen := "never"
+			if d.LastSeenAt != nil {
+				lastSeen = store.FormatTime(*d.LastSeenAt)
+			}
+			status := "active"
+			if d.RevokedAt != nil {
+				status = "revoked(" + store.FormatTime(*d.RevokedAt) + ")"
+			}
+			fmt.Printf("%s\tuser=%s (%s)\tname=%q\tplatform=%s\tlast_seen=%s\tstatus=%s\n",
+				d.ID, d.UserDisplayName, d.UserID, d.Name, d.Platform, lastSeen, status)
+		}
+		return nil
+
+	case "revoke":
+		fs := flag.NewFlagSet("device revoke", flag.ContinueOnError)
+		dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: server device revoke [--db path] <device_id>")
+		}
+		deviceID := fs.Arg(0)
+		if !store.IsValidUUID(deviceID) {
+			return errors.New("invalid device_id UUID")
+		}
+		st, err := openStore(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.RevokeDevice(context.Background(), "", true, deviceID, time.Now()); err != nil {
+			return err
+		}
+		fmt.Printf("Device %s revoked.\n", deviceID)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown device subcommand %q", sub)
+	}
+}
+
+func runUserCLI(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: server user <list|disable> [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("user list", flag.ContinueOnError)
+		dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := openStore(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		users, err := st.ListAllUsers(context.Background())
+		if err != nil {
+			return err
+		}
+		for _, u := range users {
+			fmt.Printf("%s\t%q\trole=%s\tdisabled=%v\tcreated=%s\n",
+				u.ID, u.DisplayName, u.Role, u.Disabled, store.FormatTime(u.CreatedAt))
+		}
+		return nil
+
+	case "disable":
+		fs := flag.NewFlagSet("user disable", flag.ContinueOnError)
+		dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: server user disable [--db path] <user_id>")
+		}
+		userID := fs.Arg(0)
+		if !store.IsValidUUID(userID) {
+			return errors.New("invalid user_id UUID")
+		}
+		st, err := openStore(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.DisableUser(context.Background(), userID, time.Now()); err != nil {
+			return err
+		}
+		fmt.Printf("User %s disabled and all devices revoked.\n", userID)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown user subcommand %q", sub)
+	}
+}
+
+func runListCLI(args []string) error {
+	if len(args) == 0 || args[0] != "add-member" {
+		return errors.New("usage: server list add-member [--db path] <list_id> <user_id>")
+	}
+	fs := flag.NewFlagSet("list add-member", flag.ContinueOnError)
+	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return errors.New("usage: server list add-member [--db path] <list_id> <user_id>")
+	}
+	listID, userID := fs.Arg(0), fs.Arg(1)
+	if !store.IsValidUUID(listID) || !store.IsValidUUID(userID) {
+		return errors.New("list_id and user_id must be valid UUIDs")
+	}
+	st, err := openStore(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.AddListMember(context.Background(), listID, "", userID, true, time.Now()); err != nil {
+		return err
+	}
+	fmt.Printf("User %s added to list %s.\n", userID, listID)
+	return nil
 }
 
 func envOrDefault(key, fallback string) string {

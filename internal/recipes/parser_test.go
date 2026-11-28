@@ -1,10 +1,15 @@
 package recipes_test
 
 import (
+	"context"
 	"errors"
+	"io"
 	"math"
+	"net"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"shoplist-server/internal/recipes"
 )
@@ -32,7 +37,7 @@ func strPtrEqual(a, b *string) bool {
 	return *a == *b
 }
 
-func TestValidateRecipeURL(t *testing.T) {
+func TestValidateRecipeURLAndSSRF(t *testing.T) {
 	tests := []struct {
 		name     string
 		url      string
@@ -45,19 +50,49 @@ func TestValidateRecipeURL(t *testing.T) {
 			wantSite: "jadlonomia.com",
 		},
 		{
-			name:     "aniagotuje apex",
+			name:     "aniagotuje apex https",
 			url:      "https://aniagotuje.pl/przepis/nalesniki",
 			wantSite: "aniagotuje.pl",
 		},
 		{
-			name:    "ssrf loopback ip",
-			url:     "http://127.0.0.1/admin",
+			name:    "http rejected (https only)",
+			url:     "http://www.jadlonomia.com/przepisy/zupa-z-dyni/",
+			wantErr: recipes.ErrInvalidRecipeURL,
+		},
+		{
+			name:    "ssrf loopback ipv4",
+			url:     "https://127.0.0.1/admin",
+			wantErr: recipes.ErrInvalidRecipeURL,
+		},
+		{
+			name:    "ssrf metadata ip",
+			url:     "https://169.254.169.254/latest/meta-data/",
+			wantErr: recipes.ErrInvalidRecipeURL,
+		},
+		{
+			name:    "ssrf tailnet cgnat ip",
+			url:     "https://100.64.0.1/",
+			wantErr: recipes.ErrInvalidRecipeURL,
+		},
+		{
+			name:    "ssrf loopback ipv6",
+			url:     "https://[::1]/",
 			wantErr: recipes.ErrInvalidRecipeURL,
 		},
 		{
 			name:    "ssrf file scheme",
 			url:     "file:///etc/passwd",
 			wantErr: recipes.ErrInvalidRecipeURL,
+		},
+		{
+			name:    "ssrf domain suffix bypass attempt",
+			url:     "https://jadlonomia.com.evil.tld/przepisy/foo",
+			wantErr: recipes.ErrUnsupportedRecipeSource,
+		},
+		{
+			name:    "ssrf evil subdomain attempt",
+			url:     "https://evil.jadlonomia.com/przepisy/foo",
+			wantErr: recipes.ErrUnsupportedRecipeSource,
 		},
 		{
 			name:    "unsupported external domain",
@@ -85,16 +120,134 @@ func TestValidateRecipeURL(t *testing.T) {
 	}
 }
 
+func TestIsForbiddenIP(t *testing.T) {
+	forbidden := []string{
+		"127.0.0.1",
+		"169.254.169.254",
+		"100.64.0.1",
+		"100.100.100.100",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"0.0.0.0",
+		"::1",
+		"fe80::1",
+		"fc00::1",
+		"::ffff:127.0.0.1",
+	}
+	for _, s := range forbidden {
+		ip := net.ParseIP(s)
+		if ip == nil || !recipes.IsForbiddenIP(ip) {
+			t.Fatalf("expected IP %s to be forbidden", s)
+		}
+	}
+	if recipes.IsForbiddenIP(net.ParseIP("93.184.216.34")) {
+		t.Fatalf("expected public IP 93.184.216.34 to be allowed")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestFetcherSSRFRedirectLimitsAndCache(t *testing.T) {
+	// 1. DNS resolution returning internal IP (127.0.0.1 / 169.254.169.254 / 100.64.0.1 / ::1) is blocked by DialContext.
+	for _, badIP := range []string{"127.0.0.1", "169.254.169.254", "100.64.0.1", "::1"} {
+		f := recipes.NewFetcherWithConfig(recipes.FetcherConfig{
+			LookupIP: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				return []net.IPAddr{{IP: net.ParseIP(badIP)}}, nil
+			},
+		})
+		_, err := f.Fetch(context.Background(), "https://www.jadlonomia.com/przepisy/test/")
+		if !errors.Is(err, recipes.ErrInvalidRecipeURL) {
+			t.Fatalf("expected ErrInvalidRecipeURL when DNS returns %s, got %v", badIP, err)
+		}
+	}
+
+	// 2. Redirect to internal IP or external domain is rejected.
+	redirFetcher := recipes.NewFetcherWithConfig(recipes.FetcherConfig{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"http://127.0.0.1/secret"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		}),
+	})
+	if _, err := redirFetcher.Fetch(context.Background(), "https://www.jadlonomia.com/przepisy/test/"); !errors.Is(err, recipes.ErrInvalidRecipeURL) {
+		t.Fatalf("expected ErrInvalidRecipeURL on redirect to 127.0.0.1, got %v", err)
+	}
+
+	// 3. Non-HTML Content-Type is rejected.
+	ctFetcher := recipes.NewFetcherWithConfig(recipes.FetcherConfig{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"hello":"world"}`)),
+				Request:    r,
+			}, nil
+		}),
+	})
+	if _, err := ctFetcher.Fetch(context.Background(), "https://www.jadlonomia.com/przepisy/test/"); !errors.Is(err, recipes.ErrRecipeParseFailed) {
+		t.Fatalf("expected ErrRecipeParseFailed on non-HTML Content-Type, got %v", err)
+	}
+
+	// 4. Response exceeding 2 MB limit is rejected.
+	bigBody := strings.Repeat("a", recipes.MaxRecipeBodyBytes+100)
+	bigFetcher := recipes.NewFetcherWithConfig(recipes.FetcherConfig{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+				Body:       io.NopCloser(strings.NewReader(bigBody)),
+				Request:    r,
+			}, nil
+		}),
+	})
+	if _, err := bigFetcher.Fetch(context.Background(), "https://www.jadlonomia.com/przepisy/test/"); !errors.Is(err, recipes.ErrRecipeFetchFailed) {
+		t.Fatalf("expected ErrRecipeFetchFailed on >2MB response, got %v", err)
+	}
+
+	// 5. Cache serves second Fetch without hitting Transport again.
+	calls := 0
+	htmlDoc := `<html><body><h1>Zupa</h1><h2>Składniki na 2 porcje</h2><ul><li>1 kg dyni</li></ul></body></html>`
+	cacheFetcher := recipes.NewFetcherWithConfig(recipes.FetcherConfig{
+		CacheTTL: time.Minute,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(htmlDoc)),
+				Request:    r,
+			}, nil
+		}),
+	})
+	for i := 0; i < 2; i++ {
+		rec, err := cacheFetcher.Fetch(context.Background(), "https://www.jadlonomia.com/przepisy/zupa/")
+		if err != nil || rec.Title != "Zupa" {
+			t.Fatalf("fetch #%d failed: %v", i+1, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("expected cache hit (1 transport call), got %d", calls)
+	}
+}
+
 func TestParseIngredientLineTable(t *testing.T) {
 	groupDoPodania := "Do podania"
 
 	tests := []struct {
-		name     string
-		line     string
-		inGroup  *string
-		want     recipes.Ingredient
-		wantHdr  bool
-		wantGrp  *string
+		name    string
+		line    string
+		inGroup *string
+		want    recipes.Ingredient
+		wantHdr bool
+		wantGrp *string
 	}{
 		{
 			name: "standard weight and parenthetical note",

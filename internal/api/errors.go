@@ -4,7 +4,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+)
+
+const (
+	DefaultMaxBodyBytes = 1 << 20 // 1 MB
+	ChangesMaxBodyBytes = 2 << 20 // 2 MB
 )
 
 type ErrorBody struct {
@@ -44,14 +51,29 @@ func WriteError(w http.ResponseWriter, r *http.Request, status int, code, messag
 	})
 }
 
-func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20))
+// decodeStrictJSON reads up to maxBytes, disallows unknown fields, and rejects trailing JSON tokens.
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data after JSON body")
+	}
+	return nil
 }
 
-// decodeJSONLoose decodes JSON without rejecting extra fields (for forward compatibility where needed).
-func decodeJSONLoose(r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20))
-	return dec.Decode(dst)
+func handleDecodeError(w http.ResponseWriter, r *http.Request, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		WriteError(w, r, http.StatusRequestEntityTooLarge, "VALIDATION_ERROR", "Request body exceeds maximum allowed size.", nil)
+		return
+	}
+	WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid or malformed JSON request body.", nil)
 }

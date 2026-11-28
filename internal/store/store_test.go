@@ -59,7 +59,7 @@ func TestAuthInviteAndDeviceLifecycle(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 
-	// Expired invite cannot be redeemed.
+	// Expired invite cannot be redeemed (uniform ErrInvalidInviteToken).
 	_, expiredTok, err := st.CreateInvite(ctx, store.CreateInviteInput{
 		InviteType: "new_user",
 		Role:       "admin",
@@ -78,7 +78,7 @@ func TestAuthInviteAndDeviceLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInviteToken for expired invite, got %v", err)
 	}
 
-	// Valid invite creates user & device, cannot be reused.
+	// Valid invite creates user & device (token >= 256-bit hex), cannot be reused.
 	_, adminTok, err := st.CreateInvite(ctx, store.CreateInviteInput{
 		InviteType: "new_user",
 		Role:       "admin",
@@ -88,6 +88,9 @@ func TestAuthInviteAndDeviceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(adminTok) < len("inv_live_")+48 {
+		t.Fatalf("expected >=192-bit invite token, got len %d", len(adminTok))
+	}
 	redeemed, err := st.RedeemInvite(ctx, store.RedeemInviteInput{
 		InviteToken: adminTok,
 		DisplayName: "Tomek",
@@ -96,6 +99,9 @@ func TestAuthInviteAndDeviceLifecycle(t *testing.T) {
 	}, now)
 	if err != nil {
 		t.Fatalf("redeem valid invite: %v", err)
+	}
+	if len(redeemed.DeviceToken) < len("dev_live_")+64 {
+		t.Fatalf("expected >=256-bit device token, got len %d", len(redeemed.DeviceToken))
 	}
 	if redeemed.User.Role != "admin" {
 		t.Fatalf("expected admin role, got %s", redeemed.User.Role)
@@ -142,11 +148,19 @@ func TestAuthInviteAndDeviceLifecycle(t *testing.T) {
 	}
 
 	// Revoking device produces ErrTokenRevoked.
-	if err := st.RevokeDevice(ctx, u.ID, true, linked.Device.ID, now); err != nil {
+	if err := st.RevokeDevice(ctx, u.ID, false, linked.Device.ID, now); err != nil {
 		t.Fatalf("revoke device: %v", err)
 	}
 	if _, _, err := st.AuthenticateDevice(ctx, linked.DeviceToken); !errors.Is(err, store.ErrTokenRevoked) {
 		t.Fatalf("expected ErrTokenRevoked, got %v", err)
+	}
+
+	// Disabling user revokes remaining devices and returns ErrTokenRevoked/ErrUserDisabled.
+	if err := st.DisableUser(ctx, u.ID, now); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	if _, _, err := st.AuthenticateDevice(ctx, redeemed.DeviceToken); !errors.Is(err, store.ErrTokenRevoked) {
+		t.Fatalf("expected ErrTokenRevoked after DisableUser, got %v", err)
 	}
 }
 
@@ -185,6 +199,11 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	}
 	if out1.CurrentVersion != 2 || !out1.Changed {
 		t.Fatalf("expected version 2, got %d", out1.CurrentVersion)
+	}
+
+	// Share listID with u2 so u2 can collaborate on this list.
+	if err := st.AddListMember(ctx, listID, u1.ID, u2.ID, false, t0); err != nil {
+		t.Fatalf("add list member u2: %v", err)
 	}
 
 	// 2. Idempotency: re-sending mut1 and mut2 with same device must return already_applied without bumping version.
@@ -293,14 +312,14 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	}
 
 	// 6. Pagination in GetSyncDelta: total versions 1..6 (list=1, item2=3, item1=5, unknownItem=6 -> 4 unique records).
-	page1, err := st.GetSyncDelta(ctx, 0, 2, t0.Add(30*time.Second))
+	page1, err := st.GetSyncDelta(ctx, u1.ID, 0, 2, t0.Add(30*time.Second))
 	if err != nil {
 		t.Fatalf("get delta page1: %v", err)
 	}
 	if !page1.HasMore || len(page1.Lists)+len(page1.Items) != 2 {
 		t.Fatalf("expected page1 with 2 records and has_more=true, got %+v", page1)
 	}
-	page2, err := st.GetSyncDelta(ctx, page1.NextSince, 10, t0.Add(30*time.Second))
+	page2, err := st.GetSyncDelta(ctx, u1.ID, page1.NextSince, 10, t0.Add(30*time.Second))
 	if err != nil {
 		t.Fatalf("get delta page2: %v", err)
 	}

@@ -13,6 +13,11 @@ import (
 const (
 	MaxClockSkewClamp  = 5 * time.Minute
 	MaxClockSkewReject = 24 * time.Hour
+
+	MaxListsPerUser   = 100
+	MaxItemsPerList   = 500
+	MaxQuantityRunes  = 80
+	MaxMutationsBatch = 200
 )
 
 type SyncDelta struct {
@@ -83,114 +88,8 @@ type FromRecipeOutput struct {
 	Replayed       bool           `json:"-"`
 }
 
-// AddItemsFromRecipe atomically inserts shopping items derived from an imported recipe.
-func (s *Store) AddItemsFromRecipe(
-	ctx context.Context,
-	listID, userID, deviceID string,
-	mutationID string,
-	now time.Time,
-	items []RecipeItemInput,
-) (*FromRecipeOutput, error) {
-	nowUTC := now.UTC().Truncate(time.Millisecond)
-	nowStr := FormatTime(nowUTC)
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// Idempotency check if mutation_id is provided.
-	if mutationID != "" && IsValidUUID(mutationID) {
-		var storedJSON string
-		err := tx.QueryRowContext(ctx, `
-			SELECT result_json FROM idempotency_records WHERE device_id = ? AND mutation_id = ?
-		`, deviceID, mutationID).Scan(&storedJSON)
-		if err == nil {
-			var prev FromRecipeOutput
-			if uErr := json.Unmarshal([]byte(storedJSON), &prev); uErr == nil {
-				prev.Replayed = true
-				return &prev, nil
-			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("idempotency lookup: %w", err)
-		}
-	}
-
-	parentList, found, err := getListTx(ctx, tx, listID)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, ErrListNotFound
-	}
-	if parentList.Deleted {
-		return nil, ErrListDeleted
-	}
-
-	var currentVersion int64
-	if err := tx.QueryRowContext(ctx, `SELECT current_version FROM sync_state WHERE id = 1`).Scan(&currentVersion); err != nil {
-		return nil, fmt.Errorf("read sync_state: %w", err)
-	}
-
-	created := make([]ShoppingItem, 0, len(items))
-	for _, in := range items {
-		itemID, err := NewUUID()
-		if err != nil {
-			return nil, err
-		}
-		currentVersion++
-		rec := ShoppingItem{
-			ID:                itemID,
-			ListID:            listID,
-			Name:              in.Name,
-			Quantity:          in.Quantity,
-			Checked:           false,
-			Deleted:           false,
-			UpdatedAt:         nowUTC,
-			UpdatedByUserID:   userID,
-			UpdatedByDeviceID: deviceID,
-			Version:           currentVersion,
-		}
-		if err := upsertItemTx(ctx, tx, rec); err != nil {
-			return nil, fmt.Errorf("insert recipe item: %w", err)
-		}
-		created = append(created, rec)
-	}
-
-	if len(created) > 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET current_version = ? WHERE id = 1`, currentVersion); err != nil {
-			return nil, fmt.Errorf("update sync_state: %w", err)
-		}
-	}
-
-	out := &FromRecipeOutput{
-		ListID:         listID,
-		CurrentVersion: currentVersion,
-		CreatedItems:   created,
-	}
-
-	if mutationID != "" && IsValidUUID(mutationID) {
-		rawJSON, err := json.Marshal(out)
-		if err != nil {
-			return nil, fmt.Errorf("marshal recipe idempotency: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO idempotency_records (device_id, mutation_id, result_json, created_at)
-			VALUES (?, ?, ?, ?)
-		`, deviceID, mutationID, string(rawJSON), nowStr); err != nil {
-			return nil, fmt.Errorf("insert recipe idempotency: %w", err)
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit recipe items: %w", err)
-	}
-	return out, nil
-}
-
-// GetSyncDelta returns changes strictly newer than since, up to limit combined lists+items.
-func (s *Store) GetSyncDelta(ctx context.Context, since int64, limit int, now time.Time) (*SyncDelta, error) {
+// GetSyncDelta returns changes strictly newer than since for lists the user is a member of.
+func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, limit int, now time.Time) (*SyncDelta, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("begin read tx: %w", err)
@@ -209,12 +108,13 @@ func (s *Store) GetSyncDelta(ctx context.Context, since int64, limit int, now ti
 
 	fetchLimit := limit + 1
 	listRows, err := tx.QueryContext(ctx, `
-		SELECT id, name, sort_order, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
-		FROM shopping_lists
-		WHERE version > ? AND version <= ?
-		ORDER BY version ASC
+		SELECT sl.id, sl.name, sl.sort_order, sl.deleted, sl.updated_at, sl.updated_by_user_id, sl.updated_by_device_id, sl.version
+		FROM shopping_lists sl
+		JOIN list_members lm ON lm.list_id = sl.id
+		WHERE lm.user_id = ? AND sl.version > ? AND sl.version <= ?
+		ORDER BY sl.version ASC
 		LIMIT ?
-	`, since, currentVersion, fetchLimit)
+	`, userID, since, currentVersion, fetchLimit)
 	if err != nil {
 		return nil, fmt.Errorf("query lists delta: %w", err)
 	}
@@ -243,12 +143,13 @@ func (s *Store) GetSyncDelta(ctx context.Context, since int64, limit int, now ti
 	_ = listRows.Close()
 
 	itemRows, err := tx.QueryContext(ctx, `
-		SELECT id, list_id, name, quantity, checked, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
-		FROM shopping_items
-		WHERE version > ? AND version <= ?
-		ORDER BY version ASC
+		SELECT si.id, si.list_id, si.name, si.quantity, si.checked, si.deleted, si.updated_at, si.updated_by_user_id, si.updated_by_device_id, si.version
+		FROM shopping_items si
+		JOIN list_members lm ON lm.list_id = si.list_id
+		WHERE lm.user_id = ? AND si.version > ? AND si.version <= ?
+		ORDER BY si.version ASC
 		LIMIT ?
-	`, since, currentVersion, fetchLimit)
+	`, userID, since, currentVersion, fetchLimit)
 	if err != nil {
 		return nil, fmt.Errorf("query items delta: %w", err)
 	}
@@ -315,8 +216,22 @@ func (s *Store) GetSyncDelta(ctx context.Context, since int64, limit int, now ti
 		nextSince = maxReturnedVersion
 	}
 
-	// Query household members within the same snapshot.
-	memberRows, err := tx.QueryContext(ctx, `SELECT id, display_name FROM users WHERE disabled = 0 ORDER BY created_at ASC`)
+	// Query only members who share at least one list with userID (plus self).
+	memberRows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT u.id, u.display_name
+		FROM users u
+		WHERE u.disabled = 0
+		  AND (
+		    u.id = ?
+		    OR EXISTS (
+		      SELECT 1
+		      FROM list_members lm1
+		      JOIN list_members lm2 ON lm1.list_id = lm2.list_id
+		      WHERE lm1.user_id = ? AND lm2.user_id = u.id
+		    )
+		  )
+		ORDER BY u.created_at ASC
+	`, userID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("query members: %w", err)
 	}
@@ -347,7 +262,7 @@ func (s *Store) GetSyncDelta(ctx context.Context, since int64, limit int, now ti
 	}, nil
 }
 
-// ApplyMutations processes client mutations sequentially with idempotency and LWW conflict resolution.
+// ApplyMutations processes client mutations sequentially with idempotency, membership checks, limits, and LWW.
 func (s *Store) ApplyMutations(ctx context.Context, userID, deviceID string, now time.Time, mutations []MutationInput) (*ApplyMutationsOutput, error) {
 	nowUTC := now.UTC().Truncate(time.Millisecond)
 	nowStr := FormatTime(nowUTC)
@@ -368,7 +283,6 @@ func (s *Store) ApplyMutations(ctx context.Context, userID, deviceID string, now
 	changedListSet := make(map[string]struct{})
 
 	for _, m := range mutations {
-		// 1. Idempotency check
 		if IsValidUUID(m.MutationID) {
 			var storedJSON string
 			err := tx.QueryRowContext(ctx, `
@@ -436,6 +350,232 @@ func (s *Store) ApplyMutations(ctx context.Context, userID, deviceID string, now
 	}, nil
 }
 
+// AddItemsFromRecipe atomically inserts shopping items derived from a recipe after checking membership & limits.
+func (s *Store) AddItemsFromRecipe(
+	ctx context.Context,
+	listID, userID, deviceID string,
+	mutationID string,
+	now time.Time,
+	items []RecipeItemInput,
+) (*FromRecipeOutput, error) {
+	nowUTC := now.UTC().Truncate(time.Millisecond)
+	nowStr := FormatTime(nowUTC)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if mutationID != "" && IsValidUUID(mutationID) {
+		var storedJSON string
+		err := tx.QueryRowContext(ctx, `
+			SELECT result_json FROM idempotency_records WHERE device_id = ? AND mutation_id = ?
+		`, deviceID, mutationID).Scan(&storedJSON)
+		if err == nil {
+			var prev FromRecipeOutput
+			if uErr := json.Unmarshal([]byte(storedJSON), &prev); uErr == nil {
+				prev.Replayed = true
+				return &prev, nil
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("idempotency lookup: %w", err)
+		}
+	}
+
+	parentList, found, err := getListTx(ctx, tx, listID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrListNotFound
+	}
+	isMember, err := isListMemberTx(ctx, tx, listID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !isMember {
+		return nil, ErrForbidden
+	}
+	if parentList.Deleted {
+		return nil, ErrListDeleted
+	}
+
+	activeItems, err := countActiveItemsInListTx(ctx, tx, listID)
+	if err != nil {
+		return nil, err
+	}
+	if activeItems+len(items) > MaxItemsPerList {
+		return nil, fmt.Errorf("%w: list item limit (%d) exceeded", ErrLimitExceeded, MaxItemsPerList)
+	}
+
+	var currentVersion int64
+	if err := tx.QueryRowContext(ctx, `SELECT current_version FROM sync_state WHERE id = 1`).Scan(&currentVersion); err != nil {
+		return nil, fmt.Errorf("read sync_state: %w", err)
+	}
+
+	created := make([]ShoppingItem, 0, len(items))
+	for _, in := range items {
+		itemID, err := NewUUID()
+		if err != nil {
+			return nil, err
+		}
+		currentVersion++
+		rec := ShoppingItem{
+			ID:                itemID,
+			ListID:            listID,
+			Name:              in.Name,
+			Quantity:          in.Quantity,
+			Checked:           false,
+			Deleted:           false,
+			UpdatedAt:         nowUTC,
+			UpdatedByUserID:   userID,
+			UpdatedByDeviceID: deviceID,
+			Version:           currentVersion,
+		}
+		if err := upsertItemTx(ctx, tx, rec); err != nil {
+			return nil, fmt.Errorf("insert recipe item: %w", err)
+		}
+		created = append(created, rec)
+	}
+
+	if len(created) > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET current_version = ? WHERE id = 1`, currentVersion); err != nil {
+			return nil, fmt.Errorf("update sync_state: %w", err)
+		}
+	}
+
+	out := &FromRecipeOutput{
+		ListID:         listID,
+		CurrentVersion: currentVersion,
+		CreatedItems:   created,
+	}
+
+	if mutationID != "" && IsValidUUID(mutationID) {
+		rawJSON, err := json.Marshal(out)
+		if err != nil {
+			return nil, fmt.Errorf("marshal recipe idempotency: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO idempotency_records (device_id, mutation_id, result_json, created_at)
+			VALUES (?, ?, ?, ?)
+		`, deviceID, mutationID, string(rawJSON), nowStr); err != nil {
+			return nil, fmt.Errorf("insert recipe idempotency: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit recipe items: %w", err)
+	}
+	return out, nil
+}
+
+// AddListMember grants userID membership on listID if actorUserID is already a member (or bypassOwnership for CLI).
+func (s *Store) AddListMember(ctx context.Context, listID, actorUserID, targetUserID string, bypassOwnership bool, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, found, err := getListTx(ctx, tx, listID); err != nil {
+		return err
+	} else if !found {
+		return ErrNotFound
+	}
+
+	if !bypassOwnership {
+		ok, err := isListMemberTx(ctx, tx, listID, actorUserID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrForbidden
+		}
+	}
+
+	var disabledInt int
+	err = tx.QueryRowContext(ctx, `SELECT disabled FROM users WHERE id = ?`, targetUserID).Scan(&disabledInt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if disabledInt != 0 {
+		return ErrUserDisabled
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
+		VALUES (?, ?, 'member', ?)
+	`, listID, targetUserID, FormatTime(now)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RemoveListMember revokes targetUserID's membership from listID.
+func (s *Store) RemoveListMember(ctx context.Context, listID, actorUserID, targetUserID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, found, err := getListTx(ctx, tx, listID); err != nil {
+		return err
+	} else if !found {
+		return ErrNotFound
+	}
+
+	ok, err := isListMemberTx(ctx, tx, listID, actorUserID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrForbidden
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM list_members WHERE list_id = ? AND user_id = ? AND role != 'owner'`, listID, targetUserID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// ListAuthorizedUserIDsForLists returns the set of user IDs that belong to at least one list in listIDs.
+func (s *Store) ListAuthorizedUserIDsForLists(ctx context.Context, listIDs []string) (map[string]bool, error) {
+	if len(listIDs) == 0 {
+		return map[string]bool{}, nil
+	}
+	placeholders := make([]string, len(listIDs))
+	args := make([]any, len(listIDs))
+	for i, id := range listIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := fmt.Sprintf(`SELECT DISTINCT user_id FROM list_members WHERE list_id IN (%s)`, strings.Join(placeholders, ","))
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	allowed := make(map[string]bool)
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		allowed[uid] = true
+	}
+	return allowed, rows.Err()
+}
+
 func (s *Store) processSingleMutation(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -471,7 +611,7 @@ func (s *Store) processSingleMutation(
 	switch m.Type {
 	case "list_upsert":
 		var p ListUpsertPayload
-		if err := json.Unmarshal(m.Payload, &p); err != nil {
+		if err := unmarshalStrictJSON(m.Payload, &p); err != nil {
 			return reject("VALIDATION_ERROR", "invalid payload for list_upsert"), "", false, nil
 		}
 		name := strings.TrimSpace(p.Name)
@@ -483,14 +623,31 @@ func (s *Store) processSingleMutation(
 		if err != nil {
 			return MutationResult{}, "", false, err
 		}
-		if found && !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
-			return MutationResult{
-				MutationID: m.MutationID,
-				EntityID:   m.EntityID,
-				Status:     "conflict_lost",
-				Version:    existing.Version,
-				Record:     existing,
-			}, "", false, nil
+		if found {
+			ok, err := isListMemberTx(ctx, tx, m.EntityID, userID)
+			if err != nil {
+				return MutationResult{}, "", false, err
+			}
+			if !ok {
+				return reject("FORBIDDEN", "access denied for target list"), "", false, nil
+			}
+			if !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
+				return MutationResult{
+					MutationID: m.MutationID,
+					EntityID:   m.EntityID,
+					Status:     "conflict_lost",
+					Version:    existing.Version,
+					Record:     existing,
+				}, "", false, nil
+			}
+		} else {
+			cnt, err := countActiveListsForUserTx(ctx, tx, userID)
+			if err != nil {
+				return MutationResult{}, "", false, err
+			}
+			if cnt >= MaxListsPerUser {
+				return reject("LIMIT_EXCEEDED", "maximum number of lists per account reached"), "", false, nil
+			}
 		}
 
 		*currentVersion++
@@ -507,6 +664,14 @@ func (s *Store) processSingleMutation(
 		if err := upsertListTx(ctx, tx, rec); err != nil {
 			return MutationResult{}, "", false, err
 		}
+		if !found {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
+				VALUES (?, ?, 'owner', ?)
+			`, rec.ID, userID, FormatTime(nowUTC)); err != nil {
+				return MutationResult{}, "", false, err
+			}
+		}
 		return MutationResult{
 			MutationID: m.MutationID,
 			EntityID:   m.EntityID,
@@ -520,14 +685,23 @@ func (s *Store) processSingleMutation(
 		if err != nil {
 			return MutationResult{}, "", false, err
 		}
-		if found && !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
-			return MutationResult{
-				MutationID: m.MutationID,
-				EntityID:   m.EntityID,
-				Status:     "conflict_lost",
-				Version:    existing.Version,
-				Record:     existing,
-			}, "", false, nil
+		if found {
+			ok, err := isListMemberTx(ctx, tx, m.EntityID, userID)
+			if err != nil {
+				return MutationResult{}, "", false, err
+			}
+			if !ok {
+				return reject("FORBIDDEN", "access denied for target list"), "", false, nil
+			}
+			if !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
+				return MutationResult{
+					MutationID: m.MutationID,
+					EntityID:   m.EntityID,
+					Status:     "conflict_lost",
+					Version:    existing.Version,
+					Record:     existing,
+				}, "", false, nil
+			}
 		}
 
 		name := ""
@@ -550,6 +724,14 @@ func (s *Store) processSingleMutation(
 		if err := upsertListTx(ctx, tx, rec); err != nil {
 			return MutationResult{}, "", false, err
 		}
+		if !found {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
+				VALUES (?, ?, 'owner', ?)
+			`, rec.ID, userID, FormatTime(nowUTC)); err != nil {
+				return MutationResult{}, "", false, err
+			}
+		}
 		return MutationResult{
 			MutationID: m.MutationID,
 			EntityID:   m.EntityID,
@@ -560,7 +742,7 @@ func (s *Store) processSingleMutation(
 
 	case "item_upsert":
 		var p ItemUpsertPayload
-		if err := json.Unmarshal(m.Payload, &p); err != nil {
+		if err := unmarshalStrictJSON(m.Payload, &p); err != nil {
 			return reject("VALIDATION_ERROR", "invalid payload for item_upsert"), "", false, nil
 		}
 		if !IsValidUUID(p.ListID) {
@@ -573,6 +755,9 @@ func (s *Store) processSingleMutation(
 		var qty *string
 		if p.Quantity != nil {
 			trimmed := strings.TrimSpace(*p.Quantity)
+			if len([]rune(trimmed)) > MaxQuantityRunes {
+				return reject("VALIDATION_ERROR", "quantity exceeds maximum length"), "", false, nil
+			}
 			if trimmed != "" {
 				qty = &trimmed
 			}
@@ -585,6 +770,13 @@ func (s *Store) processSingleMutation(
 		if !listFound {
 			return reject("LIST_NOT_FOUND", "target list does not exist"), "", false, nil
 		}
+		ok, err := isListMemberTx(ctx, tx, p.ListID, userID)
+		if err != nil {
+			return MutationResult{}, "", false, err
+		}
+		if !ok {
+			return reject("FORBIDDEN", "access denied for target list"), "", false, nil
+		}
 		if parentList.Deleted {
 			return reject("LIST_DELETED", "target list has been deleted"), "", false, nil
 		}
@@ -593,14 +785,28 @@ func (s *Store) processSingleMutation(
 		if err != nil {
 			return MutationResult{}, "", false, err
 		}
-		if found && !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
-			return MutationResult{
-				MutationID: m.MutationID,
-				EntityID:   m.EntityID,
-				Status:     "conflict_lost",
-				Version:    existing.Version,
-				Record:     existing,
-			}, "", false, nil
+		if found {
+			if existing.ListID != p.ListID {
+				return reject("FORBIDDEN", "cannot move item across lists"), "", false, nil
+			}
+			if !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
+				return MutationResult{
+					MutationID: m.MutationID,
+					EntityID:   m.EntityID,
+					Status:     "conflict_lost",
+					Version:    existing.Version,
+					Record:     existing,
+				}, "", false, nil
+			}
+		}
+		if !found || existing.Deleted {
+			cnt, err := countActiveItemsInListTx(ctx, tx, p.ListID)
+			if err != nil {
+				return MutationResult{}, "", false, err
+			}
+			if cnt >= MaxItemsPerList {
+				return reject("LIMIT_EXCEEDED", "maximum items per list reached"), "", false, nil
+			}
 		}
 
 		*currentVersion++
@@ -630,7 +836,7 @@ func (s *Store) processSingleMutation(
 	case "item_delete":
 		var p ItemDeletePayload
 		if len(m.Payload) > 0 {
-			if err := json.Unmarshal(m.Payload, &p); err != nil {
+			if err := unmarshalStrictJSON(m.Payload, &p); err != nil {
 				return reject("VALIDATION_ERROR", "invalid payload for item_delete"), "", false, nil
 			}
 		}
@@ -654,18 +860,30 @@ func (s *Store) processSingleMutation(
 		if !listFound {
 			return reject("LIST_NOT_FOUND", "target list does not exist"), "", false, nil
 		}
+		ok, err := isListMemberTx(ctx, tx, listID, userID)
+		if err != nil {
+			return MutationResult{}, "", false, err
+		}
+		if !ok {
+			return reject("FORBIDDEN", "access denied for target list"), "", false, nil
+		}
 		if parentList.Deleted {
 			return reject("LIST_DELETED", "target list has been deleted"), "", false, nil
 		}
 
-		if found && !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
-			return MutationResult{
-				MutationID: m.MutationID,
-				EntityID:   m.EntityID,
-				Status:     "conflict_lost",
-				Version:    existing.Version,
-				Record:     existing,
-			}, "", false, nil
+		if found {
+			if existing.ListID != listID {
+				return reject("FORBIDDEN", "item belongs to a different list"), "", false, nil
+			}
+			if !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
+				return MutationResult{
+					MutationID: m.MutationID,
+					EntityID:   m.EntityID,
+					Status:     "conflict_lost",
+					Version:    existing.Version,
+					Record:     existing,
+				}, "", false, nil
+			}
 		}
 
 		name := ""
@@ -706,8 +924,49 @@ func (s *Store) processSingleMutation(
 	}
 }
 
-// lwwWins implements LWW comparison on (updated_at, device_id).
-// Same device_id on identical timestamp wins to preserve sequential order within a batch.
+func unmarshalStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("unexpected trailing tokens")
+	}
+	return nil
+}
+
+func isListMemberTx(ctx context.Context, tx *sql.Tx, listID, userID string) (bool, error) {
+	var one int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM list_members WHERE list_id = ? AND user_id = ?`, listID, userID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func countActiveListsForUserTx(ctx context.Context, tx *sql.Tx, userID string) (int, error) {
+	var count int
+	err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM shopping_lists sl
+		JOIN list_members lm ON lm.list_id = sl.id
+		WHERE lm.user_id = ? AND sl.deleted = 0
+	`, userID).Scan(&count)
+	return count, err
+}
+
+func countActiveItemsInListTx(ctx context.Context, tx *sql.Tx, listID string) (int, error) {
+	var count int
+	err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM shopping_items WHERE list_id = ? AND deleted = 0
+	`, listID).Scan(&count)
+	return count, err
+}
+
 func lwwWins(inTime time.Time, inDeviceID string, curTime time.Time, curDeviceID string) bool {
 	if inTime.After(curTime) {
 		return true

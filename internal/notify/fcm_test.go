@@ -2,6 +2,7 @@ package notify_test
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -54,11 +55,6 @@ func TestFCMBatchingAuthorExclusionWSOnlineAndInvalidTokenCleanup(t *testing.T) 
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	// Create 3 devices:
-	// d1: author with FCM token
-	// d2: recipient offline (no WS) with valid FCM token
-	// d3: recipient online on WS with FCM token (should be skipped)
-	// d4: recipient offline with unregistered FCM token (should be cleared)
 	redeem := func(invType, role, name, devName, fcm string, targetUser *string) (store.User, store.Device) {
 		_, invTok, err := st.CreateInvite(ctx, store.CreateInviteInput{
 			InviteType:   invType,
@@ -84,9 +80,32 @@ func TestFCMBatchingAuthorExclusionWSOnlineAndInvalidTokenCleanup(t *testing.T) 
 	}
 
 	u1, d1 := redeem("new_user", "admin", "Tomek", "Tomek-Phone", "tok_d1", nil)
-	_, d2 := redeem("new_user", "member", "Ania", "Ania-Phone", "tok_d2", nil)
-	_, d3 := redeem("new_user", "member", "Kasia", "Kasia-Phone", "tok_d3", nil)
+	u2, d2 := redeem("new_user", "member", "Ania", "Ania-Phone", "tok_d2", nil)
+	u3, d3 := redeem("new_user", "member", "Kasia", "Kasia-Phone", "tok_d3", nil)
 	_, d4 := redeem("link_device", "admin", "", "Tomek-Tablet", "tok_dead", &u1.ID)
+	// u5 is NOT a member of the list (should never get push)
+	_, _ = redeem("new_user", "member", "Outsider", "Out-Phone", "tok_outsider", nil)
+
+	// Create list owned by u1 and share with u2 and u3.
+	listID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	payload, _ := json.Marshal(map[string]any{"name": "Sekretna lista", "sort_order": 0})
+	if _, err := st.ApplyMutations(ctx, u1.ID, d1.ID, now, []store.MutationInput{
+		{
+			MutationID: "11111111-1111-4111-8111-111111111111",
+			Type:       "list_upsert",
+			EntityID:   listID,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    payload,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddListMember(ctx, listID, u1.ID, u2.ID, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddListMember(ctx, listID, u1.ID, u3.ID, false, now); err != nil {
+		t.Fatal(err)
+	}
 
 	sender := &fakeFCMSender{
 		errByTok: map[string]error{
@@ -107,10 +126,10 @@ func TestFCMBatchingAuthorExclusionWSOnlineAndInvalidTokenCleanup(t *testing.T) 
 	})
 	defer notifier.Close()
 
-	// Multiple rapid updates from d1 should coalesce into 1 push with latest version 12.
-	notifier.NotifyChange(10, d1.ID, nil)
-	notifier.NotifyChange(11, d1.ID, nil)
-	notifier.NotifyChange(12, d1.ID, nil)
+	// Multiple rapid updates from d1 coalesce into 1 push with latest version 12.
+	notifier.NotifyChange(10, d1.ID, []string{listID})
+	notifier.NotifyChange(11, d1.ID, []string{listID})
+	notifier.NotifyChange(12, d1.ID, []string{listID})
 
 	time.Sleep(120 * time.Millisecond)
 
@@ -124,8 +143,15 @@ func TestFCMBatchingAuthorExclusionWSOnlineAndInvalidTokenCleanup(t *testing.T) 
 	if msgs[0].Notification != nil {
 		t.Fatalf("expected data-only message without Notification block")
 	}
-	if msgs[0].Data["type"] != "sync_available" || msgs[0].Data["version"] != "12" || msgs[0].Data["origin_device_ids"] != d1.ID {
+	if msgs[0].Data["type"] != "sync_available" || msgs[0].Data["version"] != "12" ||
+		msgs[0].Data["origin_device_ids"] != d1.ID || msgs[0].Data["list_ids"] != listID {
 		t.Fatalf("unexpected FCM data payload: %+v", msgs[0].Data)
+	}
+	// Ensure no list/item names leak into FCM data payload.
+	for k, v := range msgs[0].Data {
+		if v == "Sekretna lista" {
+			t.Fatalf("sensitive list name leaked into FCM field %s", k)
+		}
 	}
 
 	// Verify tok_dead was cleared from d4 in DB.
