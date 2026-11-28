@@ -44,6 +44,8 @@ func run(args []string) error {
 			return runUserCLI(args[1:])
 		case "list":
 			return runListCLI(args[1:])
+		case "prune":
+			return runPruneCLI(args[1:])
 		case "serve":
 			args = args[1:]
 		}
@@ -142,6 +144,8 @@ func runServe(args []string) error {
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	startInactivityPruner(sigCtx, st, logger)
 
 	select {
 	case err := <-errCh:
@@ -288,7 +292,7 @@ func runInviteCLI(args []string) error {
 
 func runDeviceCLI(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: server device <list|revoke> [flags]")
+		return errors.New("usage: server device <list|revoke|delete> [flags]")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -351,6 +355,30 @@ func runDeviceCLI(args []string) error {
 		fmt.Printf("Device %s revoked.\n", deviceID)
 		return nil
 
+	case "delete":
+		fs := flag.NewFlagSet("device delete", flag.ContinueOnError)
+		dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: server device delete [--db path] <device_id>")
+		}
+		deviceID := fs.Arg(0)
+		if !store.IsValidUUID(deviceID) {
+			return errors.New("invalid device_id UUID")
+		}
+		st, err := openStore(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.DeleteDevice(context.Background(), deviceID); err != nil {
+			return err
+		}
+		fmt.Printf("Device %s permanently deleted.\n", deviceID)
+		return nil
+
 	default:
 		return fmt.Errorf("unknown device subcommand %q", sub)
 	}
@@ -358,7 +386,7 @@ func runDeviceCLI(args []string) error {
 
 func runUserCLI(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: server user <list|disable> [flags]")
+		return errors.New("usage: server user <list|disable|delete> [flags]")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -378,6 +406,10 @@ func runUserCLI(args []string) error {
 		users, err := st.ListAllUsers(context.Background())
 		if err != nil {
 			return err
+		}
+		if len(users) == 0 {
+			fmt.Println("No users registered.")
+			return nil
 		}
 		for _, u := range users {
 			fmt.Printf("%s\t%q\trole=%s\tdisabled=%v\tcreated=%s\n",
@@ -409,9 +441,105 @@ func runUserCLI(args []string) error {
 		fmt.Printf("User %s disabled and all devices revoked.\n", userID)
 		return nil
 
+	case "delete":
+		fs := flag.NewFlagSet("user delete", flag.ContinueOnError)
+		dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: server user delete [--db path] <user_id>")
+		}
+		userID := fs.Arg(0)
+		if !store.IsValidUUID(userID) {
+			return errors.New("invalid user_id UUID")
+		}
+		st, err := openStore(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.DeleteUser(context.Background(), userID); err != nil {
+			return err
+		}
+		fmt.Printf("User %s permanently deleted.\n", userID)
+		return nil
+
 	default:
 		return fmt.Errorf("unknown user subcommand %q", sub)
 	}
+}
+
+func runPruneCLI(args []string) error {
+	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
+	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+	ttl := fs.Duration("ttl", defaultInactivityTTL(), "Inactivity TTL (default 1440h = 60 days)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := openStore(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	res, err := st.PruneInactive(context.Background(), *ttl, time.Now())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Pruned inactive records (ttl=%s): deleted_devices=%d deleted_users=%d\n",
+		ttl.String(), res.DeletedDevices, res.DeletedUsers)
+	return nil
+}
+
+func defaultInactivityTTL() time.Duration {
+	if raw := os.Getenv("INACTIVITY_TTL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 60 * 24 * time.Hour
+}
+
+func startInactivityPruner(ctx context.Context, st *store.Store, logger *slog.Logger) {
+	ttl := defaultInactivityTTL()
+	interval := 6 * time.Hour
+	if raw := os.Getenv("INACTIVITY_PRUNE_INTERVAL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			interval = d
+		}
+	}
+
+	runOnce := func() {
+		pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		res, err := st.PruneInactive(pruneCtx, ttl, time.Now())
+		if err != nil {
+			logger.Error("inactivity_prune_failed", "err", err)
+			return
+		}
+		if res.DeletedDevices > 0 || res.DeletedUsers > 0 {
+			logger.Info("audit_inactivity_pruned",
+				"ttl", ttl.String(),
+				"deleted_devices", res.DeletedDevices,
+				"deleted_users", res.DeletedUsers,
+			)
+		}
+	}
+
+	runOnce()
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runOnce()
+			}
+		}
+	}()
 }
 
 func runListCLI(args []string) error {

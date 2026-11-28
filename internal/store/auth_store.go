@@ -40,6 +40,11 @@ type DeviceInfo struct {
 	UserRole        string
 }
 
+type PruneResult struct {
+	DeletedDevices int
+	DeletedUsers   int
+}
+
 // CreateInvite creates a new single-use invite (192-bit CSPRNG token) and returns the stored Invite plus raw token.
 func (s *Store) CreateInvite(ctx context.Context, in CreateInviteInput, now time.Time) (Invite, string, error) {
 	id, err := NewUUID()
@@ -678,7 +683,10 @@ func (s *Store) DisableUser(ctx context.Context, userID string, now time.Time) e
 	`, nowStr, userID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // CountUsers returns total user count (used by CLI bootstrap).
@@ -708,4 +716,185 @@ func (s *Store) GetUser(ctx context.Context, userID string) (*User, error) {
 	}
 	u.CreatedAt = t
 	return &u, nil
+}
+
+// DeleteDevice permanently deletes a device and its idempotency/ticket records.
+func (s *Store) DeleteDevice(ctx context.Context, deviceID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM idempotency_records WHERE device_id = ?`, deviceID); err != nil {
+		return fmt.Errorf("delete device idempotency: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM devices WHERE id = ?`, deviceID)
+	if err != nil {
+		return fmt.Errorf("delete device: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// DeleteUser permanently deletes a user, their devices, created invites, and any private lists
+// that have no other members (shared lists remain intact for other members).
+func (s *Store) DeleteUser(ctx context.Context, userID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := deleteUserTx(ctx, tx, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func deleteUserTx(ctx context.Context, tx *sql.Tx, userID string) error {
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, userID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+
+	// Collect lists owned solely by this user before cascading list_members.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT list_id
+		FROM list_members
+		WHERE list_id IN (SELECT list_id FROM list_members WHERE user_id = ?)
+		GROUP BY list_id
+		HAVING COUNT(*) = 1
+	`, userID)
+	if err != nil {
+		return fmt.Errorf("find private lists: %w", err)
+	}
+	var privateListIDs []string
+	for rows.Next() {
+		var lid string
+		if err := rows.Scan(&lid); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		privateListIDs = append(privateListIDs, lid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM idempotency_records WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?)
+	`, userID); err != nil {
+		return fmt.Errorf("delete user idempotency: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM invites WHERE created_by = ?`, userID); err != nil {
+		return fmt.Errorf("delete user invites: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID); err != nil {
+		return fmt.Errorf("delete user: %w", err)
+	}
+
+	for _, lid := range privateListIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM shopping_items WHERE list_id = ?`, lid); err != nil {
+			return fmt.Errorf("delete private list items: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM shopping_lists WHERE id = ?`, lid); err != nil {
+			return fmt.Errorf("delete private list: %w", err)
+		}
+	}
+	return nil
+}
+
+// PruneInactive removes devices inactive longer than ttl and users with no remaining active devices
+// whose accounts are older than ttl (default 60 days).
+func (s *Store) PruneInactive(ctx context.Context, ttl time.Duration, now time.Time) (PruneResult, error) {
+	var res PruneResult
+	cutoff := FormatTime(now.UTC().Add(-ttl))
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Prune stale devices.
+	devRows, err := tx.QueryContext(ctx, `
+		SELECT d.id
+		FROM devices d
+		JOIN users u ON u.id = d.user_id
+		WHERE COALESCE(d.last_seen_at, u.created_at) < ?
+	`, cutoff)
+	if err != nil {
+		return res, fmt.Errorf("query stale devices: %w", err)
+	}
+	var staleDeviceIDs []string
+	for devRows.Next() {
+		var id string
+		if err := devRows.Scan(&id); err != nil {
+			_ = devRows.Close()
+			return res, err
+		}
+		staleDeviceIDs = append(staleDeviceIDs, id)
+	}
+	if err := devRows.Err(); err != nil {
+		_ = devRows.Close()
+		return res, err
+	}
+	_ = devRows.Close()
+
+	for _, devID := range staleDeviceIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM idempotency_records WHERE device_id = ?`, devID); err != nil {
+			return res, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM devices WHERE id = ?`, devID); err != nil {
+			return res, err
+		}
+		res.DeletedDevices++
+	}
+
+	// 2. Prune users who are older than cutoff and have no remaining devices.
+	userRows, err := tx.QueryContext(ctx, `
+		SELECT u.id
+		FROM users u
+		WHERE u.created_at < ?
+		  AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = u.id)
+	`, cutoff)
+	if err != nil {
+		return res, fmt.Errorf("query stale users: %w", err)
+	}
+	var staleUserIDs []string
+	for userRows.Next() {
+		var id string
+		if err := userRows.Scan(&id); err != nil {
+			_ = userRows.Close()
+			return res, err
+		}
+		staleUserIDs = append(staleUserIDs, id)
+	}
+	if err := userRows.Err(); err != nil {
+		_ = userRows.Close()
+		return res, err
+	}
+	_ = userRows.Close()
+
+	for _, uid := range staleUserIDs {
+		if err := deleteUserTx(ctx, tx, uid); err != nil {
+			return res, err
+		}
+		res.DeletedUsers++
+	}
+
+	// 3. Clean expired WS tickets as well.
+	_, _ = tx.ExecContext(ctx, `DELETE FROM ws_tickets WHERE expires_at <= ?`, FormatTime(now.UTC()))
+
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	return res, nil
 }

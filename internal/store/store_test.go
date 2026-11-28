@@ -379,3 +379,126 @@ func TestSyncListDeletedRejectsItem(t *testing.T) {
 		t.Fatalf("expected LIST_DELETED rejection, got %+v", out.Results[0])
 	}
 }
+
+func TestDeleteUserDeviceAndInactivityPrune(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// Create u1 (active), u2 (mixed: old device + fresh device), u3 (inactive 61 days)
+	u1, d1, _ := createUserAndDevice(t, st, "ActiveUser", "admin", "ActivePhone")
+	u2, d2Old, _ := createUserAndDevice(t, st, "MixedUser", "member", "OldPhone")
+	u3, d3Old, _ := createUserAndDevice(t, st, "StaleUser", "member", "StalePhone")
+
+	now := time.Now().UTC()
+	staleTime := now.Add(-61 * 24 * time.Hour)
+	freshTime := now.Add(-5 * 24 * time.Hour)
+
+	// Link a second fresh device for u2
+	_, linkTok, err := st.CreateInvite(ctx, store.CreateInviteInput{
+		InviteType:   "link_device",
+		TargetUserID: &u2.ID,
+		Role:         u2.Role,
+		CreatedBy:    u2.ID,
+		TTL:          time.Hour,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2FreshRes, err := st.RedeemInvite(ctx, store.RedeemInviteInput{
+		InviteToken: linkTok, DeviceName: "NewPhone", Platform: "android",
+	}, freshTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Age d2Old, d3Old, and u3's created_at past 60 days; age u2's created_at past 60 days too
+	if err := st.TouchDeviceLastSeen(ctx, d2Old.ID, staleTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TouchDeviceLastSeen(ctx, d3Old.ID, staleTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a private list for u3 and a shared list between u1 and u3
+	privList := "11111111-aaaa-4111-8111-111111111111"
+	sharedList := "22222222-aaaa-4222-8222-222222222222"
+	if _, err := st.ApplyMutations(ctx, u3.ID, d3Old.ID, now, []store.MutationInput{
+		{
+			MutationID: "11111111-1111-4111-8111-111111111111",
+			Type:       "list_upsert",
+			EntityID:   privList,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"name": "U3 Private", "sort_order": 0}),
+		},
+		{
+			MutationID: "22222222-2222-4222-8222-222222222222",
+			Type:       "item_upsert",
+			EntityID:   "33333333-3333-4333-8333-333333333333",
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"list_id": privList, "name": "mleko", "checked": false}),
+		},
+		{
+			MutationID: "44444444-4444-4444-8444-444444444444",
+			Type:       "list_upsert",
+			EntityID:   sharedList,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"name": "Shared", "sort_order": 1}),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddListMember(ctx, sharedList, u3.ID, u1.ID, false, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Note: u3.CreatedAt was just set to "now", so PruneInactive at now+61d shouldn't prune u1/d1 if we set last_seen for d1!
+	// Let's test PruneInactive at now + 61 days? No, better touch d1 & d2Fresh at now, and test with ttl=60d at now:
+	// Wait: u3.CreatedAt is "now", so let's run PruneInactive with futureNow = now + 61 days while keeping d1 & d2Fresh active at now+55d!
+	d1Recent := now.Add(55 * 24 * time.Hour)
+	if err := st.TouchDeviceLastSeen(ctx, d1.ID, d1Recent); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TouchDeviceLastSeen(ctx, d2FreshRes.Device.ID, d1Recent); err != nil {
+		t.Fatal(err)
+	}
+
+	futureNow := now.Add(61 * 24 * time.Hour)
+	pruned, err := st.PruneInactive(ctx, 60*24*time.Hour, futureNow)
+	if err != nil {
+		t.Fatalf("prune inactive: %v", err)
+	}
+	if pruned.DeletedDevices != 2 || pruned.DeletedUsers != 1 {
+		t.Fatalf("expected 2 deleted devices (d2Old, d3Old) and 1 deleted user (u3), got %+v", pruned)
+	}
+
+	// u1 and u2 must still exist; u3 must be gone.
+	if _, err := st.GetUser(ctx, u1.ID); err != nil {
+		t.Fatalf("u1 should survive: %v", err)
+	}
+	if _, err := st.GetUser(ctx, u2.ID); err != nil {
+		t.Fatalf("u2 should survive because d2Fresh is active: %v", err)
+	}
+	if _, err := st.GetUser(ctx, u3.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("u3 should be deleted, got %v", err)
+	}
+
+	// Shared list must still exist for u1, while u3's private list was cleaned up.
+	deltaU1, err := st.GetSyncDelta(ctx, u1.ID, 0, 100, futureNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltaU1.Lists) != 1 || deltaU1.Lists[0].ID != sharedList {
+		t.Fatalf("expected only sharedList to survive for u1, got %+v", deltaU1.Lists)
+	}
+
+	// Explicit DeleteDevice and DeleteUser
+	if err := st.DeleteDevice(ctx, d2FreshRes.Device.ID); err != nil {
+		t.Fatalf("delete device: %v", err)
+	}
+	if err := st.DeleteUser(ctx, u2.ID); err != nil {
+		t.Fatalf("delete user: %v", err)
+	}
+	if _, err := st.GetUser(ctx, u2.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("u2 should be deleted")
+	}
+}

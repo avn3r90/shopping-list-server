@@ -88,13 +88,18 @@ docker compose exec server /usr/local/bin/server invite create --type link_devic
 docker compose exec server /usr/local/bin/server invite list
 docker compose exec server /usr/local/bin/server invite revoke <INVITE_UUID>
 
-# Lista urządzeń (z datą ostatniego użycia) / unieważnienie urządzenia
+# Lista urządzeń (z datą ostatniego użycia) / unieważnienie / trwałe usunięcie
 docker compose exec server /usr/local/bin/server device list
 docker compose exec server /usr/local/bin/server device revoke <DEVICE_UUID>
+docker compose exec server /usr/local/bin/server device delete <DEVICE_UUID>
 
-# Lista użytkowników / zablokowanie konta i odcięcie wszystkich urządzeń
+# Lista użytkowników / zablokowanie konta / trwałe usunięcie konta (i prywatnych list)
 docker compose exec server /usr/local/bin/server user list
 docker compose exec server /usr/local/bin/server user disable <USER_UUID>
+docker compose exec server /usr/local/bin/server user delete <USER_UUID>
+
+# Ręczne czyszczenie nieaktywnych kont i urządzeń (domyślnie automatycznie co 6h po 60 dniach bez użycia)
+docker compose exec server /usr/local/bin/server prune
 
 # Udostępnienie listy innemu użytkownikowi
 docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <USER_UUID>
@@ -181,6 +186,8 @@ go run ./cmd/server serve --addr :8080 --db ./data/shoplist.db
 | `TRUSTED_PROXIES` | *(puste)* | Lista CIDR/IP zaufanych proxy dla `X-Forwarded-For` |
 | `RECIPE_ALLOWED_DOMAINS` | `jadlonomia.com,...` | Dozwolone domeny importu przepisów (tylko HTTPS) |
 | `WS_ALLOWED_ORIGINS` | *(puste)* | Dozwolone nagłówki `Origin` dla `/api/v1/ws` |
+| `INACTIVITY_TTL` | `1440h` (60 dni) | Czas bezczynności, po którym nieaktywne urządzenia i użytkownicy są automatycznie usuwani |
+| `INACTIVITY_PRUNE_INTERVAL` | `6h` | Częstotliwość automatycznego czyszczenia nieaktywnych kont i urządzeń |
 | `FCM_DEBOUNCE_WINDOW` | `7s` | Okno grupowania zmian przed wysłaniem pusha FCM |
 | `FIREBASE_CREDENTIALS_FILE` | *(puste)* | Ścieżka do JSON klucza konta usługi Firebase (`:ro`) |
 | `FIREBASE_CREDENTIALS_JSON` | *(puste)* | Zawartość JSON klucza konta usługi Firebase |
