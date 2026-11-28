@@ -1,0 +1,119 @@
+# Shopping List Server (Offline-First)
+
+Samohostowany serwer API `v1` dla wspólnych list zakupów (offline-first) zgodny z kontraktem [`../API.md`](../API.md).
+
+## Stack
+
+- **Go** (stdlib `net/http` z routerem wzorców, bez zewnętrznych frameworków webowych)
+- **SQLite** przez `modernc.org/sqlite` (czyste Go, bez CGO) z migracjami wbudowanymi przez `embed`
+- **WebSocket**: `github.com/coder/websocket` (ping/pong 30s/15s, broadcast sygnałów `sync_available` z pominięciem autora)
+- **FCM**: `firebase.google.com/go/v4` (wiadomości `data`-only z oknem grupowania i automatycznym usuwaniem wygasłych tokenów)
+- **Parser przepisów**: `github.com/PuerkitoBio/goquery` (JSON-LD `schema.org/Recipe` + fallback HTML dla `jadlonomia.com` i `aniagotuje.pl`, ochrona SSRF)
+- **Docker**: wieloetapowy build statycznej binarki na bazie `alpine:latest` + reverse proxy `caddy:alpine`
+
+## Struktura projektu
+
+```text
+server/
+├── cmd/server/            # Punkt wejścia serwera HTTP/WS oraz CLI (invite create/list/revoke)
+├── internal/
+│   ├── api/               # Router net/http, middleware auth/rate-limit, handlery REST
+│   ├── store/             # SQLite + embedowane migracje, modele, LWW, idempotency_records
+│   ├── sync/              # Warstwa koordynacji delta sync i powiadamiania obserwatorów
+│   ├── notify/            # Hub WebSocket (/ws) oraz FCMNotifier z oknem grupowania
+│   └── recipes/           # Fetcher (SSRF protection) + parser JSON-LD/HTML
+├── Dockerfile
+├── docker-compose.yml
+├── Caddyfile
+└── .env.example
+```
+
+## Uruchomienie w Dockerze (zalecane)
+
+1. Skopiuj plik konfiguracji środowiskowej:
+   ```bash
+   cp .env.example .env
+   ```
+   Ustaw `DOMAIN` (np. `zakupy.twojadomena.pl` — Caddy automatycznie uzyska certyfikat TLS z Let's Encrypt; lokalnie zostaw `localhost`).
+
+2. Zbuduj i uruchom kontenery:
+   ```bash
+   docker compose up -d --build
+   ```
+
+3. Sprawdź zdrowie serwera:
+   ```bash
+   curl https://zakupy.twojadomena.pl/api/v1/health
+   # lub lokalnie:
+   curl -k https://localhost/api/v1/health
+   ```
+
+4. Wygeneruj pierwsze zaproszenie administratora przez subkomendę CLI:
+   ```bash
+   docker compose exec server /usr/local/bin/server invite create
+   ```
+   Gdy w bazie nie ma jeszcze żadnego użytkownika, domyślnie tworzone jest zaproszenie dla roli `admin`. Wydrukowany `invite_token` (lub `invite_uri`) użyj w aplikacji Android (`POST /api/v1/auth/redeem`).
+
+### Dodatkowe komendy CLI
+
+```bash
+# Utwórz zaproszenie dla kolejnego domownika (member) ważne 48h
+docker compose exec server /usr/local/bin/server invite create --type new_user --role member --ttl 48h
+
+# Utwórz zaproszenie do podpięcia kolejnego urządzenia istniejącego użytkownika
+docker compose exec server /usr/local/bin/server invite create --type link_device --user-id <USER_UUID>
+
+# Lista aktywnych zaproszeń
+docker compose exec server /usr/local/bin/server invite list
+
+# Unieważnienie zaproszenia
+docker compose exec server /usr/local/bin/server invite revoke <INVITE_UUID>
+```
+
+## Konfiguracja Firebase (FCM)
+
+Serwer wysyła ciche powiadomienia `data`-only (`type: "sync_available"`) do urządzeń, które nie mają aktualnie otwartego połączenia WebSocket i nie były jedynym autorem zmian w oknie grupowania.
+
+1. W [Firebase Console](https://console.firebase.google.com/) utwórz projekt i dodaj aplikację Android (pobierz `google-services.json` do aplikacji klienckiej).
+2. Przejdź do **Project settings -> Service accounts -> Generate new private key** i pobierz plik JSON klucza konta usługi.
+3. Umieść plik jako `firebase-service-account.json` w katalogu `server/` i w `docker-compose.yml` odkomentuj montowanie wolumenu:
+   ```yaml
+   volumes:
+     - shoplist_data:/data
+     - ./firebase-service-account.json:/secrets/firebase.json:ro
+   ```
+4. W pliku `.env` ustaw:
+   ```env
+   FIREBASE_CREDENTIALS_FILE=/secrets/firebase.json
+   FCM_DEBOUNCE_WINDOW=7s
+   ```
+   *(Alternatywnie możesz przekazać zawartość klucza w `FIREBASE_CREDENTIALS_JSON` bez montowania pliku).*
+5. Zrestartuj kontener:
+   ```bash
+   docker compose up -d server
+   ```
+   Jeśli żadne poświadczenia Firebase nie są ustawione, serwer uruchomi się poprawnie z wyłączonym FCM (`fcm_disabled` w logach) i nadal będzie obsługiwać REST oraz WebSocket `/ws`.
+
+## Uruchomienie lokalne i testy (bez Dockera)
+
+```bash
+# Uruchomienie wszystkich testów (SQLite :memory:, sync, auth, WS, FCM, parser przepisów)
+go test -v ./...
+
+# Utworzenie pierwszego zaproszenia
+go run ./cmd/server invite create
+
+# Start serwera
+go run ./cmd/server serve --addr :8080 --db ./data/shoplist.db
+```
+
+## Zmienne środowiskowe
+
+| Zmienna | Domyślna wartość | Opis |
+|---|---|---|
+| `LISTEN_ADDR` | `:8080` | Adres nasłuchiwania HTTP/WS |
+| `DB_PATH` | `./data/shoplist.db` | Ścieżka do pliku bazy SQLite |
+| `FCM_DEBOUNCE_WINDOW` | `7s` | Okno grupowania zmian przed wysłaniem pusha FCM |
+| `FIREBASE_CREDENTIALS_FILE` | *(puste)* | Ścieżka do JSON klucza konta usługi Firebase |
+| `FIREBASE_CREDENTIALS_JSON` | *(puste)* | Zawartość JSON klucza konta usługi Firebase |
+| `GOOGLE_APPLICATION_CREDENTIALS` | *(puste)* | Standardowa zmienna GCP ADC (fallback) |

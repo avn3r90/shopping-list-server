@@ -1,0 +1,822 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	MaxClockSkewClamp  = 5 * time.Minute
+	MaxClockSkewReject = 24 * time.Hour
+)
+
+type SyncDelta struct {
+	Since          int64           `json:"since"`
+	NextSince      int64           `json:"next_since"`
+	CurrentVersion int64           `json:"current_version"`
+	HasMore        bool            `json:"has_more"`
+	ServerTime     string          `json:"server_time"`
+	Members        []MemberSummary `json:"members"`
+	Lists          []ShoppingList  `json:"lists"`
+	Items          []ShoppingItem  `json:"items"`
+}
+
+type MutationInput struct {
+	MutationID string          `json:"mutation_id"`
+	Type       string          `json:"type"`
+	EntityID   string          `json:"entity_id"`
+	UpdatedAt  string          `json:"updated_at"`
+	Payload    json.RawMessage `json:"payload"`
+}
+
+type ListUpsertPayload struct {
+	Name      string `json:"name"`
+	SortOrder int    `json:"sort_order"`
+}
+
+type ItemUpsertPayload struct {
+	ListID   string  `json:"list_id"`
+	Name     string  `json:"name"`
+	Quantity *string `json:"quantity"`
+	Checked  bool    `json:"checked"`
+}
+
+type ItemDeletePayload struct {
+	ListID string `json:"list_id"`
+}
+
+type MutationError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type MutationResult struct {
+	MutationID string         `json:"mutation_id"`
+	EntityID   string         `json:"entity_id"`
+	Status     string         `json:"status"`
+	Version    int64          `json:"version,omitempty"`
+	Record     any            `json:"record,omitempty"`
+	Error      *MutationError `json:"error,omitempty"`
+}
+
+type ApplyMutationsOutput struct {
+	CurrentVersion int64
+	Results        []MutationResult
+	Changed        bool
+	ChangedListIDs []string
+}
+
+type RecipeItemInput struct {
+	Name     string
+	Quantity *string
+}
+
+type FromRecipeOutput struct {
+	ListID         string         `json:"list_id"`
+	CurrentVersion int64          `json:"current_version"`
+	CreatedItems   []ShoppingItem `json:"created_items"`
+	Replayed       bool           `json:"-"`
+}
+
+// AddItemsFromRecipe atomically inserts shopping items derived from an imported recipe.
+func (s *Store) AddItemsFromRecipe(
+	ctx context.Context,
+	listID, userID, deviceID string,
+	mutationID string,
+	now time.Time,
+	items []RecipeItemInput,
+) (*FromRecipeOutput, error) {
+	nowUTC := now.UTC().Truncate(time.Millisecond)
+	nowStr := FormatTime(nowUTC)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Idempotency check if mutation_id is provided.
+	if mutationID != "" && IsValidUUID(mutationID) {
+		var storedJSON string
+		err := tx.QueryRowContext(ctx, `
+			SELECT result_json FROM idempotency_records WHERE device_id = ? AND mutation_id = ?
+		`, deviceID, mutationID).Scan(&storedJSON)
+		if err == nil {
+			var prev FromRecipeOutput
+			if uErr := json.Unmarshal([]byte(storedJSON), &prev); uErr == nil {
+				prev.Replayed = true
+				return &prev, nil
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("idempotency lookup: %w", err)
+		}
+	}
+
+	parentList, found, err := getListTx(ctx, tx, listID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrListNotFound
+	}
+	if parentList.Deleted {
+		return nil, ErrListDeleted
+	}
+
+	var currentVersion int64
+	if err := tx.QueryRowContext(ctx, `SELECT current_version FROM sync_state WHERE id = 1`).Scan(&currentVersion); err != nil {
+		return nil, fmt.Errorf("read sync_state: %w", err)
+	}
+
+	created := make([]ShoppingItem, 0, len(items))
+	for _, in := range items {
+		itemID, err := NewUUID()
+		if err != nil {
+			return nil, err
+		}
+		currentVersion++
+		rec := ShoppingItem{
+			ID:                itemID,
+			ListID:            listID,
+			Name:              in.Name,
+			Quantity:          in.Quantity,
+			Checked:           false,
+			Deleted:           false,
+			UpdatedAt:         nowUTC,
+			UpdatedByUserID:   userID,
+			UpdatedByDeviceID: deviceID,
+			Version:           currentVersion,
+		}
+		if err := upsertItemTx(ctx, tx, rec); err != nil {
+			return nil, fmt.Errorf("insert recipe item: %w", err)
+		}
+		created = append(created, rec)
+	}
+
+	if len(created) > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET current_version = ? WHERE id = 1`, currentVersion); err != nil {
+			return nil, fmt.Errorf("update sync_state: %w", err)
+		}
+	}
+
+	out := &FromRecipeOutput{
+		ListID:         listID,
+		CurrentVersion: currentVersion,
+		CreatedItems:   created,
+	}
+
+	if mutationID != "" && IsValidUUID(mutationID) {
+		rawJSON, err := json.Marshal(out)
+		if err != nil {
+			return nil, fmt.Errorf("marshal recipe idempotency: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO idempotency_records (device_id, mutation_id, result_json, created_at)
+			VALUES (?, ?, ?, ?)
+		`, deviceID, mutationID, string(rawJSON), nowStr); err != nil {
+			return nil, fmt.Errorf("insert recipe idempotency: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit recipe items: %w", err)
+	}
+	return out, nil
+}
+
+// GetSyncDelta returns changes strictly newer than since, up to limit combined lists+items.
+func (s *Store) GetSyncDelta(ctx context.Context, since int64, limit int, now time.Time) (*SyncDelta, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var currentVersion, minAvailable int64
+	if err := tx.QueryRowContext(ctx, `SELECT current_version, min_available_version FROM sync_state WHERE id = 1`).
+		Scan(&currentVersion, &minAvailable); err != nil {
+		return nil, fmt.Errorf("read sync_state: %w", err)
+	}
+
+	if since < minAvailable {
+		return nil, ErrSyncResetRequired
+	}
+
+	fetchLimit := limit + 1
+	listRows, err := tx.QueryContext(ctx, `
+		SELECT id, name, sort_order, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
+		FROM shopping_lists
+		WHERE version > ? AND version <= ?
+		ORDER BY version ASC
+		LIMIT ?
+	`, since, currentVersion, fetchLimit)
+	if err != nil {
+		return nil, fmt.Errorf("query lists delta: %w", err)
+	}
+	var allLists []ShoppingList
+	for listRows.Next() {
+		var l ShoppingList
+		var delInt int
+		var updStr string
+		if err := listRows.Scan(&l.ID, &l.Name, &l.SortOrder, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version); err != nil {
+			_ = listRows.Close()
+			return nil, fmt.Errorf("scan list delta: %w", err)
+		}
+		l.Deleted = delInt != 0
+		t, err := ParseTime(updStr)
+		if err != nil {
+			_ = listRows.Close()
+			return nil, fmt.Errorf("parse list updated_at: %w", err)
+		}
+		l.UpdatedAt = t
+		allLists = append(allLists, l)
+	}
+	if err := listRows.Err(); err != nil {
+		_ = listRows.Close()
+		return nil, err
+	}
+	_ = listRows.Close()
+
+	itemRows, err := tx.QueryContext(ctx, `
+		SELECT id, list_id, name, quantity, checked, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
+		FROM shopping_items
+		WHERE version > ? AND version <= ?
+		ORDER BY version ASC
+		LIMIT ?
+	`, since, currentVersion, fetchLimit)
+	if err != nil {
+		return nil, fmt.Errorf("query items delta: %w", err)
+	}
+	var allItems []ShoppingItem
+	for itemRows.Next() {
+		var it ShoppingItem
+		var qty sql.NullString
+		var chkInt, delInt int
+		var updStr string
+		if err := itemRows.Scan(&it.ID, &it.ListID, &it.Name, &qty, &chkInt, &delInt, &updStr, &it.UpdatedByUserID, &it.UpdatedByDeviceID, &it.Version); err != nil {
+			_ = itemRows.Close()
+			return nil, fmt.Errorf("scan item delta: %w", err)
+		}
+		if qty.Valid {
+			v := qty.String
+			it.Quantity = &v
+		}
+		it.Checked = chkInt != 0
+		it.Deleted = delInt != 0
+		t, err := ParseTime(updStr)
+		if err != nil {
+			_ = itemRows.Close()
+			return nil, fmt.Errorf("parse item updated_at: %w", err)
+		}
+		it.UpdatedAt = t
+		allItems = append(allItems, it)
+	}
+	if err := itemRows.Err(); err != nil {
+		_ = itemRows.Close()
+		return nil, err
+	}
+	_ = itemRows.Close()
+
+	// Merge-sort lists and items by strictly ascending version up to limit.
+	listsOut := make([]ShoppingList, 0)
+	itemsOut := make([]ShoppingItem, 0)
+	li, ii := 0, 0
+	taken := 0
+	var maxReturnedVersion int64
+	for taken < limit && (li < len(allLists) || ii < len(allItems)) {
+		takeList := false
+		if ii >= len(allItems) {
+			takeList = true
+		} else if li < len(allLists) && allLists[li].Version < allItems[ii].Version {
+			takeList = true
+		}
+		if takeList {
+			l := allLists[li]
+			listsOut = append(listsOut, l)
+			maxReturnedVersion = l.Version
+			li++
+		} else {
+			it := allItems[ii]
+			itemsOut = append(itemsOut, it)
+			maxReturnedVersion = it.Version
+			ii++
+		}
+		taken++
+	}
+
+	hasMore := (li < len(allLists)) || (ii < len(allItems))
+	nextSince := currentVersion
+	if hasMore {
+		nextSince = maxReturnedVersion
+	}
+
+	// Query household members within the same snapshot.
+	memberRows, err := tx.QueryContext(ctx, `SELECT id, display_name FROM users WHERE disabled = 0 ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("query members: %w", err)
+	}
+	members := make([]MemberSummary, 0)
+	for memberRows.Next() {
+		var m MemberSummary
+		if err := memberRows.Scan(&m.ID, &m.DisplayName); err != nil {
+			_ = memberRows.Close()
+			return nil, fmt.Errorf("scan member: %w", err)
+		}
+		members = append(members, m)
+	}
+	if err := memberRows.Err(); err != nil {
+		_ = memberRows.Close()
+		return nil, err
+	}
+	_ = memberRows.Close()
+
+	return &SyncDelta{
+		Since:          since,
+		NextSince:      nextSince,
+		CurrentVersion: currentVersion,
+		HasMore:        hasMore,
+		ServerTime:     FormatTime(now),
+		Members:        members,
+		Lists:          listsOut,
+		Items:          itemsOut,
+	}, nil
+}
+
+// ApplyMutations processes client mutations sequentially with idempotency and LWW conflict resolution.
+func (s *Store) ApplyMutations(ctx context.Context, userID, deviceID string, now time.Time, mutations []MutationInput) (*ApplyMutationsOutput, error) {
+	nowUTC := now.UTC().Truncate(time.Millisecond)
+	nowStr := FormatTime(nowUTC)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin write tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var currentVersion int64
+	if err := tx.QueryRowContext(ctx, `SELECT current_version FROM sync_state WHERE id = 1`).Scan(&currentVersion); err != nil {
+		return nil, fmt.Errorf("read sync_state: %w", err)
+	}
+
+	results := make([]MutationResult, 0, len(mutations))
+	changed := false
+	changedListSet := make(map[string]struct{})
+
+	for _, m := range mutations {
+		// 1. Idempotency check
+		if IsValidUUID(m.MutationID) {
+			var storedJSON string
+			err := tx.QueryRowContext(ctx, `
+				SELECT result_json FROM idempotency_records WHERE device_id = ? AND mutation_id = ?
+			`, deviceID, m.MutationID).Scan(&storedJSON)
+			if err == nil {
+				var prev MutationResult
+				if uErr := json.Unmarshal([]byte(storedJSON), &prev); uErr == nil {
+					prev.Status = "already_applied"
+					results = append(results, prev)
+					continue
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("idempotency lookup: %w", err)
+			}
+		}
+
+		res, listIDChanged, applied, err := s.processSingleMutation(ctx, tx, userID, deviceID, nowUTC, m, &currentVersion)
+		if err != nil {
+			return nil, err
+		}
+		if applied {
+			changed = true
+			if listIDChanged != "" {
+				changedListSet[listIDChanged] = struct{}{}
+			}
+		}
+
+		if IsValidUUID(m.MutationID) {
+			rawJSON, err := json.Marshal(res)
+			if err != nil {
+				return nil, fmt.Errorf("marshal idempotency result: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO idempotency_records (device_id, mutation_id, result_json, created_at)
+				VALUES (?, ?, ?, ?)
+			`, deviceID, m.MutationID, string(rawJSON), nowStr); err != nil {
+				return nil, fmt.Errorf("insert idempotency record: %w", err)
+			}
+		}
+
+		results = append(results, res)
+	}
+
+	if changed {
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET current_version = ? WHERE id = 1`, currentVersion); err != nil {
+			return nil, fmt.Errorf("update sync_state: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit mutations: %w", err)
+	}
+
+	changedListIDs := make([]string, 0, len(changedListSet))
+	for id := range changedListSet {
+		changedListIDs = append(changedListIDs, id)
+	}
+
+	return &ApplyMutationsOutput{
+		CurrentVersion: currentVersion,
+		Results:        results,
+		Changed:        changed,
+		ChangedListIDs: changedListIDs,
+	}, nil
+}
+
+func (s *Store) processSingleMutation(
+	ctx context.Context,
+	tx *sql.Tx,
+	userID, deviceID string,
+	nowUTC time.Time,
+	m MutationInput,
+	currentVersion *int64,
+) (res MutationResult, changedListID string, applied bool, err error) {
+	reject := func(code, msg string) MutationResult {
+		return MutationResult{
+			MutationID: m.MutationID,
+			EntityID:   m.EntityID,
+			Status:     "rejected",
+			Error:      &MutationError{Code: code, Message: msg},
+		}
+	}
+
+	if !IsValidUUID(m.MutationID) || !IsValidUUID(m.EntityID) {
+		return reject("VALIDATION_ERROR", "mutation_id and entity_id must be valid canonical UUIDs"), "", false, nil
+	}
+
+	updatedAt, err := ParseTime(m.UpdatedAt)
+	if err != nil {
+		return reject("INVALID_TIMESTAMP", "updated_at must be valid RFC 3339 timestamp"), "", false, nil
+	}
+	if updatedAt.After(nowUTC.Add(MaxClockSkewReject)) {
+		return reject("INVALID_TIMESTAMP", "updated_at is too far in the future"), "", false, nil
+	}
+	if updatedAt.After(nowUTC.Add(MaxClockSkewClamp)) {
+		updatedAt = nowUTC
+	}
+
+	switch m.Type {
+	case "list_upsert":
+		var p ListUpsertPayload
+		if err := json.Unmarshal(m.Payload, &p); err != nil {
+			return reject("VALIDATION_ERROR", "invalid payload for list_upsert"), "", false, nil
+		}
+		name := strings.TrimSpace(p.Name)
+		if len([]rune(name)) < 1 || len([]rune(name)) > 80 {
+			return reject("VALIDATION_ERROR", "list name must be 1..80 characters"), "", false, nil
+		}
+
+		existing, found, err := getListTx(ctx, tx, m.EntityID)
+		if err != nil {
+			return MutationResult{}, "", false, err
+		}
+		if found && !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
+			return MutationResult{
+				MutationID: m.MutationID,
+				EntityID:   m.EntityID,
+				Status:     "conflict_lost",
+				Version:    existing.Version,
+				Record:     existing,
+			}, "", false, nil
+		}
+
+		*currentVersion++
+		rec := ShoppingList{
+			ID:                m.EntityID,
+			Name:              name,
+			SortOrder:         p.SortOrder,
+			Deleted:           false,
+			UpdatedAt:         updatedAt,
+			UpdatedByUserID:   userID,
+			UpdatedByDeviceID: deviceID,
+			Version:           *currentVersion,
+		}
+		if err := upsertListTx(ctx, tx, rec); err != nil {
+			return MutationResult{}, "", false, err
+		}
+		return MutationResult{
+			MutationID: m.MutationID,
+			EntityID:   m.EntityID,
+			Status:     "applied",
+			Version:    rec.Version,
+			Record:     rec,
+		}, rec.ID, true, nil
+
+	case "list_delete":
+		existing, found, err := getListTx(ctx, tx, m.EntityID)
+		if err != nil {
+			return MutationResult{}, "", false, err
+		}
+		if found && !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
+			return MutationResult{
+				MutationID: m.MutationID,
+				EntityID:   m.EntityID,
+				Status:     "conflict_lost",
+				Version:    existing.Version,
+				Record:     existing,
+			}, "", false, nil
+		}
+
+		name := ""
+		sortOrder := 0
+		if found {
+			name = existing.Name
+			sortOrder = existing.SortOrder
+		}
+		*currentVersion++
+		rec := ShoppingList{
+			ID:                m.EntityID,
+			Name:              name,
+			SortOrder:         sortOrder,
+			Deleted:           true,
+			UpdatedAt:         updatedAt,
+			UpdatedByUserID:   userID,
+			UpdatedByDeviceID: deviceID,
+			Version:           *currentVersion,
+		}
+		if err := upsertListTx(ctx, tx, rec); err != nil {
+			return MutationResult{}, "", false, err
+		}
+		return MutationResult{
+			MutationID: m.MutationID,
+			EntityID:   m.EntityID,
+			Status:     "applied",
+			Version:    rec.Version,
+			Record:     rec,
+		}, rec.ID, true, nil
+
+	case "item_upsert":
+		var p ItemUpsertPayload
+		if err := json.Unmarshal(m.Payload, &p); err != nil {
+			return reject("VALIDATION_ERROR", "invalid payload for item_upsert"), "", false, nil
+		}
+		if !IsValidUUID(p.ListID) {
+			return reject("VALIDATION_ERROR", "payload.list_id must be a valid UUID"), "", false, nil
+		}
+		name := strings.TrimSpace(p.Name)
+		if len([]rune(name)) < 1 || len([]rune(name)) > 160 {
+			return reject("VALIDATION_ERROR", "item name must be 1..160 characters"), "", false, nil
+		}
+		var qty *string
+		if p.Quantity != nil {
+			trimmed := strings.TrimSpace(*p.Quantity)
+			if trimmed != "" {
+				qty = &trimmed
+			}
+		}
+
+		parentList, listFound, err := getListTx(ctx, tx, p.ListID)
+		if err != nil {
+			return MutationResult{}, "", false, err
+		}
+		if !listFound {
+			return reject("LIST_NOT_FOUND", "target list does not exist"), "", false, nil
+		}
+		if parentList.Deleted {
+			return reject("LIST_DELETED", "target list has been deleted"), "", false, nil
+		}
+
+		existing, found, err := getItemTx(ctx, tx, m.EntityID)
+		if err != nil {
+			return MutationResult{}, "", false, err
+		}
+		if found && !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
+			return MutationResult{
+				MutationID: m.MutationID,
+				EntityID:   m.EntityID,
+				Status:     "conflict_lost",
+				Version:    existing.Version,
+				Record:     existing,
+			}, "", false, nil
+		}
+
+		*currentVersion++
+		rec := ShoppingItem{
+			ID:                m.EntityID,
+			ListID:            p.ListID,
+			Name:              name,
+			Quantity:          qty,
+			Checked:           p.Checked,
+			Deleted:           false,
+			UpdatedAt:         updatedAt,
+			UpdatedByUserID:   userID,
+			UpdatedByDeviceID: deviceID,
+			Version:           *currentVersion,
+		}
+		if err := upsertItemTx(ctx, tx, rec); err != nil {
+			return MutationResult{}, "", false, err
+		}
+		return MutationResult{
+			MutationID: m.MutationID,
+			EntityID:   m.EntityID,
+			Status:     "applied",
+			Version:    rec.Version,
+			Record:     rec,
+		}, rec.ListID, true, nil
+
+	case "item_delete":
+		var p ItemDeletePayload
+		if len(m.Payload) > 0 {
+			if err := json.Unmarshal(m.Payload, &p); err != nil {
+				return reject("VALIDATION_ERROR", "invalid payload for item_delete"), "", false, nil
+			}
+		}
+		existing, found, err := getItemTx(ctx, tx, m.EntityID)
+		if err != nil {
+			return MutationResult{}, "", false, err
+		}
+
+		listID := p.ListID
+		if listID == "" && found {
+			listID = existing.ListID
+		}
+		if !IsValidUUID(listID) {
+			return reject("VALIDATION_ERROR", "payload.list_id must be a valid UUID"), "", false, nil
+		}
+
+		parentList, listFound, err := getListTx(ctx, tx, listID)
+		if err != nil {
+			return MutationResult{}, "", false, err
+		}
+		if !listFound {
+			return reject("LIST_NOT_FOUND", "target list does not exist"), "", false, nil
+		}
+		if parentList.Deleted {
+			return reject("LIST_DELETED", "target list has been deleted"), "", false, nil
+		}
+
+		if found && !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
+			return MutationResult{
+				MutationID: m.MutationID,
+				EntityID:   m.EntityID,
+				Status:     "conflict_lost",
+				Version:    existing.Version,
+				Record:     existing,
+			}, "", false, nil
+		}
+
+		name := ""
+		var qty *string
+		checked := false
+		if found {
+			name = existing.Name
+			qty = existing.Quantity
+			checked = existing.Checked
+		}
+
+		*currentVersion++
+		rec := ShoppingItem{
+			ID:                m.EntityID,
+			ListID:            listID,
+			Name:              name,
+			Quantity:          qty,
+			Checked:           checked,
+			Deleted:           true,
+			UpdatedAt:         updatedAt,
+			UpdatedByUserID:   userID,
+			UpdatedByDeviceID: deviceID,
+			Version:           *currentVersion,
+		}
+		if err := upsertItemTx(ctx, tx, rec); err != nil {
+			return MutationResult{}, "", false, err
+		}
+		return MutationResult{
+			MutationID: m.MutationID,
+			EntityID:   m.EntityID,
+			Status:     "applied",
+			Version:    rec.Version,
+			Record:     rec,
+		}, rec.ListID, true, nil
+
+	default:
+		return reject("VALIDATION_ERROR", "unsupported mutation type"), "", false, nil
+	}
+}
+
+// lwwWins implements LWW comparison on (updated_at, device_id).
+// Same device_id on identical timestamp wins to preserve sequential order within a batch.
+func lwwWins(inTime time.Time, inDeviceID string, curTime time.Time, curDeviceID string) bool {
+	if inTime.After(curTime) {
+		return true
+	}
+	if inTime.Before(curTime) {
+		return false
+	}
+	return inDeviceID >= curDeviceID
+}
+
+func getListTx(ctx context.Context, tx *sql.Tx, id string) (ShoppingList, bool, error) {
+	var l ShoppingList
+	var delInt int
+	var updStr string
+	err := tx.QueryRowContext(ctx, `
+		SELECT id, name, sort_order, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
+		FROM shopping_lists
+		WHERE id = ?
+	`, id).Scan(&l.ID, &l.Name, &l.SortOrder, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ShoppingList{}, false, nil
+	}
+	if err != nil {
+		return ShoppingList{}, false, fmt.Errorf("get list %s: %w", id, err)
+	}
+	l.Deleted = delInt != 0
+	t, err := ParseTime(updStr)
+	if err != nil {
+		return ShoppingList{}, false, err
+	}
+	l.UpdatedAt = t
+	return l, true, nil
+}
+
+func upsertListTx(ctx context.Context, tx *sql.Tx, l ShoppingList) error {
+	delInt := 0
+	if l.Deleted {
+		delInt = 1
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO shopping_lists (id, name, sort_order, deleted, updated_at, updated_by_user_id, updated_by_device_id, version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			sort_order = excluded.sort_order,
+			deleted = excluded.deleted,
+			updated_at = excluded.updated_at,
+			updated_by_user_id = excluded.updated_by_user_id,
+			updated_by_device_id = excluded.updated_by_device_id,
+			version = excluded.version
+	`, l.ID, l.Name, l.SortOrder, delInt, FormatTime(l.UpdatedAt), l.UpdatedByUserID, l.UpdatedByDeviceID, l.Version)
+	return err
+}
+
+func getItemTx(ctx context.Context, tx *sql.Tx, id string) (ShoppingItem, bool, error) {
+	var it ShoppingItem
+	var qty sql.NullString
+	var chkInt, delInt int
+	var updStr string
+	err := tx.QueryRowContext(ctx, `
+		SELECT id, list_id, name, quantity, checked, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
+		FROM shopping_items
+		WHERE id = ?
+	`, id).Scan(&it.ID, &it.ListID, &it.Name, &qty, &chkInt, &delInt, &updStr, &it.UpdatedByUserID, &it.UpdatedByDeviceID, &it.Version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ShoppingItem{}, false, nil
+	}
+	if err != nil {
+		return ShoppingItem{}, false, fmt.Errorf("get item %s: %w", id, err)
+	}
+	if qty.Valid {
+		v := qty.String
+		it.Quantity = &v
+	}
+	it.Checked = chkInt != 0
+	it.Deleted = delInt != 0
+	t, err := ParseTime(updStr)
+	if err != nil {
+		return ShoppingItem{}, false, err
+	}
+	it.UpdatedAt = t
+	return it, true, nil
+}
+
+func upsertItemTx(ctx context.Context, tx *sql.Tx, it ShoppingItem) error {
+	var qty sql.NullString
+	if it.Quantity != nil {
+		qty = sql.NullString{String: *it.Quantity, Valid: true}
+	}
+	chkInt, delInt := 0, 0
+	if it.Checked {
+		chkInt = 1
+	}
+	if it.Deleted {
+		delInt = 1
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO shopping_items (id, list_id, name, quantity, checked, deleted, updated_at, updated_by_user_id, updated_by_device_id, version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			list_id = excluded.list_id,
+			name = excluded.name,
+			quantity = excluded.quantity,
+			checked = excluded.checked,
+			deleted = excluded.deleted,
+			updated_at = excluded.updated_at,
+			updated_by_user_id = excluded.updated_by_user_id,
+			updated_by_device_id = excluded.updated_by_device_id,
+			version = excluded.version
+	`, it.ID, it.ListID, it.Name, qty, chkInt, delInt, FormatTime(it.UpdatedAt), it.UpdatedByUserID, it.UpdatedByDeviceID, it.Version)
+	return err
+}

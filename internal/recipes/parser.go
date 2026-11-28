@@ -1,0 +1,669 @@
+package recipes
+
+import (
+	"encoding/json"
+	"fmt"
+	"html"
+	"io"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/PuerkitoBio/goquery"
+)
+
+var unicodeFractions = map[rune]float64{
+	'½': 0.5,
+	'⅓': 1.0 / 3.0,
+	'⅔': 2.0 / 3.0,
+	'¼': 0.25,
+	'¾': 0.75,
+	'⅕': 0.2,
+	'⅖': 0.4,
+	'⅗': 0.6,
+	'⅘': 0.8,
+	'⅙': 1.0 / 6.0,
+	'⅚': 5.0 / 6.0,
+	'⅛': 0.125,
+	'⅜': 0.375,
+	'⅝': 0.625,
+	'⅞': 0.875,
+}
+
+var knownUnits = map[string]struct{}{
+	"g": {}, "kg": {}, "dag": {}, "dkg": {}, "mg": {},
+	"ml": {}, "l": {}, "litr": {}, "litra": {}, "litry": {}, "litrów": {},
+	"łyżka": {}, "łyżki": {}, "łyżek": {},
+	"łyżeczka": {}, "łyżeczki": {}, "łyżeczek": {},
+	"szklanka": {}, "szklanki": {}, "szklanek": {}, "szkl": {}, "szkl.": {},
+	"szt": {}, "szt.": {}, "sztuka": {}, "sztuki": {}, "sztuk": {},
+	"op": {}, "op.": {}, "opakowanie": {}, "opakowania": {}, "opakowań": {},
+	"puszka": {}, "puszki": {}, "puszek": {},
+	"słoik": {}, "słoiki": {}, "słoików": {},
+	"ząbek": {}, "ząbki": {}, "ząbków": {},
+	"pęczek": {}, "pęczki": {}, "pęczków": {},
+	"garść": {}, "garście": {}, "garści": {},
+	"plaster": {}, "plastry": {}, "plastrów": {}, "plasterek": {}, "plasterki": {}, "plasterków": {},
+	"kawałek": {}, "kawałki": {}, "kawałków": {},
+	"listek": {}, "listki": {}, "listków": {}, "liść": {}, "liście": {}, "liści": {},
+	"kropla": {}, "krople": {}, "kropli": {},
+	"szczypta": {}, "szczypty": {}, "szczypt": {},
+	"kostka": {}, "kostki": {}, "kostek": {},
+	"tabliczka": {}, "tabliczki": {}, "tabliczek": {},
+	"główka": {}, "główki": {}, "główek": {},
+	"gałązka": {}, "gałązki": {}, "gałązek": {},
+	"laska": {}, "laski": {}, "lasek": {},
+	"porcja": {}, "porcje": {}, "porcji": {},
+	"kromka": {}, "kromki": {}, "kromek": {},
+}
+
+var (
+	servingsHeadingRe = regexp.MustCompile(`(?i)składniki(?:\s+na\s+(?:ok\.\s*)?(\d+(?:[.,]\d+)?))?`)
+	numberExtractRe   = regexp.MustCompile(`\d+(?:[.,]\d+)?`)
+	optionalMarkerRe  = regexp.MustCompile(`(?i)(?:\(\s*opcjonalnie\s*\)|[,;\-–—]?\s*\bopcjonalnie\b[:\s]*)`)
+	parenNoteRe       = regexp.MustCompile(`\s*\(([^)]+)\)\s*`)
+	trailingNoteRe    = regexp.MustCompile(`(?i)\s*,\s*(do smaku|do podania|do posypania|do dekoracji|do smażenia|według uznania|wg uznania)\s*$`)
+	rangePrefixRe     = regexp.MustCompile(`^(\d+(?:[.,]\d+)?(?:\s*[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])?|\d+\s+\d+/\d+|\d+/\d+|[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])\s*(?:[-–—]|do)\s*(\d+(?:[.,]\d+)?(?:\s*[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])?|\d+\s+\d+/\d+|\d+/\d+|[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?:\s+|$)(.*)$`)
+	mixedUnicodeRe    = regexp.MustCompile(`^(\d+)\s*([½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?:\s+|$)(.*)$`)
+	pureUnicodeRe     = regexp.MustCompile(`^([½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?:\s+|$)(.*)$`)
+	mixedASCIIFracRe  = regexp.MustCompile(`^(\d+)\s+(\d+)/(\d+)(?:\s+|$)(.*)$`)
+	pureASCIIFracRe   = regexp.MustCompile(`^(\d+)/(\d+)(?:\s+|$)(.*)$`)
+	decimalPrefixRe   = regexp.MustCompile(`^(\d+(?:[.,]\d+)?)(?:\s+|$)(.*)$`)
+	approxPrefixRe    = regexp.MustCompile(`(?i)^(?:ok\.?|około|mniej więcej)\s+`)
+)
+
+// ParseHTML extracts RecipeImport from HTML using JSON-LD first, falling back to HTML selectors.
+func ParseHTML(r io.Reader, sourceURL, sourceSite string) (*RecipeImport, error) {
+	doc, err := goquery.NewDocumentFromReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid HTML: %v", ErrRecipeParseFailed, err)
+	}
+
+	if rec := parseFromJSONLD(doc, sourceURL, sourceSite); rec != nil {
+		return rec, nil
+	}
+	if rec := parseFromHTMLBlocks(doc, sourceURL, sourceSite); rec != nil {
+		return rec, nil
+	}
+	return nil, fmt.Errorf("%w: could not locate recipe title or ingredients", ErrRecipeParseFailed)
+}
+
+func parseFromJSONLD(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {
+	var found *RecipeImport
+	doc.Find(`script[type="application/ld+json"]`).EachWithBreak(func(_ int, s *goquery.Selection) bool {
+		raw := strings.TrimSpace(s.Text())
+		if raw == "" {
+			return true
+		}
+		var data any
+		if err := json.Unmarshal([]byte(raw), &data); err != nil {
+			return true
+		}
+		obj := findRecipeObject(data)
+		if obj == nil {
+			return true
+		}
+		rawIngs := extractStringSlice(obj["recipeIngredient"])
+		if len(rawIngs) == 0 {
+			rawIngs = extractStringSlice(obj["ingredients"])
+		}
+		if len(rawIngs) == 0 {
+			return true
+		}
+
+		title := cleanText(extractString(obj["name"]))
+		if title == "" {
+			title = extractHTMLTitle(doc)
+		}
+		servings := parseServingsValue(obj["recipeYield"])
+		if servings == nil {
+			servings = extractServingsFromHTML(doc)
+		}
+
+		ingredients := normalizeIngredientLines(rawIngs)
+		if len(ingredients) == 0 {
+			return true
+		}
+
+		found = &RecipeImport{
+			SourceURL:   sourceURL,
+			SourceSite:  sourceSite,
+			Title:       title,
+			Servings:    servings,
+			Ingredients: ingredients,
+		}
+		return false
+	})
+	return found
+}
+
+func findRecipeObject(v any) map[string]any {
+	switch x := v.(type) {
+	case map[string]any:
+		if hasRecipeType(x["@type"]) {
+			return x
+		}
+		if graph, ok := x["@graph"]; ok {
+			if found := findRecipeObject(graph); found != nil {
+				return found
+			}
+		}
+	case []any:
+		for _, elem := range x {
+			if found := findRecipeObject(elem); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+func hasRecipeType(t any) bool {
+	switch x := t.(type) {
+	case string:
+		return strings.EqualFold(x, "Recipe") || strings.HasSuffix(strings.ToLower(x), "/recipe")
+	case []any:
+		for _, elem := range x {
+			if hasRecipeType(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []any:
+		for _, e := range x {
+			if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func extractStringSlice(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, elem := range arr {
+		if s, ok := elem.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func parseServingsValue(v any) *float64 {
+	switch x := v.(type) {
+	case float64:
+		if x > 0 {
+			val := roundFloat(x)
+			return &val
+		}
+	case string:
+		return parseServingsText(x)
+	case []any:
+		for _, elem := range x {
+			if s := parseServingsValue(elem); s != nil {
+				return s
+			}
+		}
+	}
+	return nil
+}
+
+func parseServingsText(s string) *float64 {
+	m := numberExtractRe.FindString(s)
+	if m == "" {
+		return nil
+	}
+	m = strings.ReplaceAll(m, ",", ".")
+	v, err := strconv.ParseFloat(m, 64)
+	if err != nil || v <= 0 {
+		return nil
+	}
+	v = roundFloat(v)
+	return &v
+}
+
+func extractHTMLTitle(doc *goquery.Document) string {
+	if h1 := cleanText(doc.Find("h1").First().Text()); h1 != "" {
+		return h1
+	}
+	return cleanText(doc.Find("title").First().Text())
+}
+
+func extractServingsFromHTML(doc *goquery.Document) *float64 {
+	var servings *float64
+	doc.Find("h2, h3, h4, p, div, span").EachWithBreak(func(_ int, s *goquery.Selection) bool {
+		txt := cleanText(s.Text())
+		if len(txt) > 120 {
+			return true
+		}
+		if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
+			servings = parseServingsText(m[1])
+			return servings == nil
+		}
+		return true
+	})
+	return servings
+}
+
+func parseFromHTMLBlocks(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {
+	title := extractHTMLTitle(doc)
+	if title == "" {
+		return nil
+	}
+
+	var servings *float64
+	var rawLines []string
+
+	// Strategy A: Find specific ingredient container classes (aniagotuje.pl / jadlonomia.com / WPRM).
+	containerSelectors := []string{
+		".recipe-ing-list",
+		".ingredients",
+		".recipe-ingredients",
+		".wprm-recipe-ingredients-container",
+		"[itemprop='recipeIngredient']",
+	}
+	for _, sel := range containerSelectors {
+		cont := doc.Find(sel)
+		if cont.Length() == 0 {
+			continue
+		}
+		if sel == "[itemprop='recipeIngredient']" {
+			cont.Each(func(_ int, item *goquery.Selection) {
+				if t := cleanText(item.Text()); t != "" {
+					rawLines = append(rawLines, t)
+				}
+			})
+		} else {
+			rawLines = collectLinesFromContainer(cont.First(), &servings)
+		}
+		if len(rawLines) > 0 {
+			break
+		}
+	}
+
+	// Strategy B: Find a heading containing "Składniki" (e.g. "Składniki na 4 porcje") and walk siblings.
+	if len(rawLines) == 0 {
+		doc.Find("h2, h3, h4, p, strong").EachWithBreak(func(_ int, h *goquery.Selection) bool {
+			txt := cleanText(h.Text())
+			if len(txt) > 100 || !strings.Contains(strings.ToLower(txt), "składniki") {
+				return true
+			}
+			if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
+				servings = parseServingsText(m[1])
+			}
+			// Walk sibling elements until next major heading.
+			for sib := h.Next(); sib.Length() > 0; sib = sib.Next() {
+				tag := goquery.NodeName(sib)
+				sibText := cleanText(sib.Text())
+				if sibText == "" {
+					continue
+				}
+				lower := strings.ToLower(sibText)
+				if (tag == "h2" || tag == "h3") && (strings.Contains(lower, "przygotowanie") ||
+					strings.Contains(lower, "wykonanie") ||
+					strings.Contains(lower, "sposób") ||
+					strings.Contains(lower, "instrukcj")) {
+					break
+				}
+				if tag == "ul" || tag == "ol" {
+					sib.Find("li").Each(func(_ int, li *goquery.Selection) {
+						if t := cleanText(li.Text()); t != "" {
+							rawLines = append(rawLines, t)
+						}
+					})
+				} else if tag == "p" || tag == "h3" || tag == "h4" || tag == "strong" || tag == "div" {
+					if sib.Find("li").Length() > 0 {
+						rawLines = append(rawLines, collectLinesFromContainer(sib, &servings)...)
+					} else if strings.HasSuffix(sibText, ":") || isLikelyGroupHeading(sibText) {
+						rawLines = append(rawLines, ensureColon(sibText))
+					} else if tag == "p" && len(sibText) < 120 {
+						// Some blogs put each ingredient in a <p> or separated by <br>
+						htmlFrag, _ := sib.Html()
+						for _, part := range splitBR(htmlFrag) {
+							if p := cleanText(stripTags(part)); p != "" {
+								rawLines = append(rawLines, p)
+							}
+						}
+					}
+				}
+			}
+			return len(rawLines) == 0
+		})
+	}
+
+	if servings == nil {
+		servings = extractServingsFromHTML(doc)
+	}
+
+	ingredients := normalizeIngredientLines(rawLines)
+	if len(ingredients) == 0 {
+		return nil
+	}
+
+	return &RecipeImport{
+		SourceURL:   sourceURL,
+		SourceSite:  sourceSite,
+		Title:       title,
+		Servings:    servings,
+		Ingredients: ingredients,
+	}
+}
+
+func collectLinesFromContainer(cont *goquery.Selection, servings **float64) []string {
+	var lines []string
+	cont.Children().Each(func(_ int, child *goquery.Selection) {
+		tag := goquery.NodeName(child)
+		txt := cleanText(child.Text())
+		if txt == "" {
+			return
+		}
+		if *servings == nil {
+			if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
+				*servings = parseServingsText(m[1])
+			}
+		}
+		if strings.HasPrefix(strings.ToLower(txt), "składniki") && !strings.HasSuffix(txt, ":") {
+			return
+		}
+		switch tag {
+		case "h2", "h3", "h4", "h5":
+			if !strings.HasPrefix(strings.ToLower(txt), "składniki") {
+				lines = append(lines, ensureColon(txt))
+			}
+		case "ul", "ol":
+			child.Find("li").Each(func(_ int, li *goquery.Selection) {
+				if t := cleanText(li.Text()); t != "" {
+					lines = append(lines, t)
+				}
+			})
+		case "p":
+			if strings.HasSuffix(txt, ":") || (child.Find("strong, b").Length() > 0 && cleanText(child.Find("strong, b").Text()) == txt) {
+				lines = append(lines, ensureColon(txt))
+			} else {
+				htmlFrag, _ := child.Html()
+				for _, part := range splitBR(htmlFrag) {
+					if p := cleanText(stripTags(part)); p != "" {
+						lines = append(lines, p)
+					}
+				}
+			}
+		case "div":
+			lines = append(lines, collectLinesFromContainer(child, servings)...)
+		}
+	})
+	if len(lines) == 0 {
+		cont.Find("li").Each(func(_ int, li *goquery.Selection) {
+			if t := cleanText(li.Text()); t != "" {
+				lines = append(lines, t)
+			}
+		})
+	}
+	return lines
+}
+
+func isLikelyGroupHeading(s string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), ":"))
+	switch lower {
+	case "do podania", "do dekoracji", "do posypania", "sos", "ciasto", "nadzienie", "marynata", "na sos", "na ciasto", "na wierzch":
+		return true
+	}
+	return false
+}
+
+func ensureColon(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasSuffix(s, ":") {
+		return s + ":"
+	}
+	return s
+}
+
+func normalizeIngredientLines(lines []string) []Ingredient {
+	out := make([]Ingredient, 0, len(lines))
+	var currentGroup *string
+	for _, raw := range lines {
+		ing, newGroup, isHeader := ParseIngredientLine(raw, currentGroup)
+		if isHeader {
+			currentGroup = newGroup
+			continue
+		}
+		if ing.Name == "" {
+			continue
+		}
+		out = append(out, ing)
+	}
+	return out
+}
+
+// ParseIngredientLine parses and normalizes a single Polish recipe ingredient line.
+func ParseIngredientLine(raw string, currentGroup *string) (ing Ingredient, nextGroup *string, isHeader bool) {
+	line := cleanText(raw)
+	line = strings.TrimLeft(line, "-•* \t")
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return Ingredient{}, currentGroup, true
+	}
+
+	// Check if line is a section header like "Do podania:" or "Sos:"
+	if strings.HasSuffix(line, ":") && len([]rune(line)) <= 60 {
+		grp := normalizeGroupName(strings.TrimSuffix(line, ":"))
+		if grp != "" {
+			return Ingredient{}, &grp, true
+		}
+	}
+
+	var groupCopy *string
+	if currentGroup != nil {
+		g := *currentGroup
+		groupCopy = &g
+	}
+
+	optional := false
+	if groupCopy != nil && strings.EqualFold(*groupCopy, "do podania") {
+		optional = true
+	}
+
+	// Handle "opcjonalnie" marker
+	if optionalMarkerRe.MatchString(line) {
+		optional = true
+		line = optionalMarkerRe.ReplaceAllString(line, " ")
+		line = cleanText(line)
+	}
+
+	// Strip approximate prefix like "ok. "
+	line = approxPrefixRe.ReplaceAllString(line, "")
+	line = strings.TrimSpace(line)
+
+	var qty *float64
+	var rangeNote string
+	rest := line
+
+	// 1. Range prefix: "2–3 ząbki czosnku" or "1,5-2 łyżki"
+	if m := rangePrefixRe.FindStringSubmatch(line); len(m) == 4 {
+		low, ok1 := parseQuantityToken(m[1])
+		high, ok2 := parseQuantityToken(m[2])
+		if ok1 && ok2 {
+			val := roundFloat(low)
+			qty = &val
+			rangeNote = fmt.Sprintf("%s–%s", formatNum(low), formatNum(high))
+			rest = strings.TrimSpace(m[3])
+		}
+	}
+
+	// 2. Single quantity prefix (mixed unicode, pure unicode, ASCII fraction, decimal)
+	if qty == nil {
+		if val, rem, ok := parseLeadingQuantity(line); ok {
+			r := roundFloat(val)
+			qty = &r
+			rest = rem
+		}
+	}
+
+	// Extract unit if qty is present
+	var unit *string
+	if qty != nil && rest != "" {
+		fields := strings.Fields(rest)
+		if len(fields) > 1 {
+			cand := strings.TrimRight(fields[0], ",")
+			if _, ok := knownUnits[strings.ToLower(cand)]; ok {
+				u := cand
+				unit = &u
+				rest = strings.TrimSpace(strings.TrimPrefix(rest, fields[0]))
+			}
+		}
+	}
+
+	// Extract notes (parentheses and trailing "do smaku", etc.)
+	var notes []string
+	if rangeNote != "" {
+		if unit != nil {
+			notes = append(notes, rangeNote+" "+*unit)
+		} else {
+			notes = append(notes, rangeNote)
+		}
+	}
+
+	if m := parenNoteRe.FindAllStringSubmatch(rest, -1); len(m) > 0 {
+		for _, sub := range m {
+			if n := cleanText(sub[1]); n != "" {
+				notes = append(notes, n)
+			}
+		}
+		rest = parenNoteRe.ReplaceAllString(rest, " ")
+	}
+
+	if m := trailingNoteRe.FindStringSubmatch(rest); len(m) == 2 {
+		notes = append(notes, strings.ToLower(cleanText(m[1])))
+		rest = trailingNoteRe.ReplaceAllString(rest, "")
+	} else if qty == nil {
+		// Also catch un-comma'd trailing "do smaku" when qty is nil, e.g. "sól i pieprz do smaku"
+		lowerRest := strings.ToLower(rest)
+		for _, phrase := range []string{" do smaku", " do podania", " do posypania", " według uznania", " wg uznania"} {
+			if strings.HasSuffix(lowerRest, phrase) {
+				notes = append(notes, strings.TrimSpace(phrase))
+				rest = strings.TrimSpace(rest[:len(rest)-len(phrase)])
+				break
+			}
+		}
+	}
+
+	// Clean trailing/leading punctuation on name
+	name := strings.TrimSpace(rest)
+	name = strings.Trim(name, ",-–—;:")
+	name = cleanText(name)
+	if name == "" && len(notes) > 0 {
+		name = notes[0]
+		notes = notes[1:]
+	}
+
+	var notePtr *string
+	if len(notes) > 0 {
+		joined := strings.Join(notes, ", ")
+		notePtr = &joined
+	}
+
+	return Ingredient{
+		Qty:      qty,
+		Unit:     unit,
+		Name:     name,
+		Note:     notePtr,
+		Optional: optional,
+		Group:    groupCopy,
+	}, currentGroup, false
+}
+
+func parseLeadingQuantity(s string) (float64, string, bool) {
+	if m := mixedUnicodeRe.FindStringSubmatch(s); len(m) == 4 {
+		whole, err := strconv.ParseFloat(m[1], 64)
+		frac, ok := unicodeFractions[[]rune(m[2])[0]]
+		if err == nil && ok {
+			return whole + frac, strings.TrimSpace(m[3]), true
+		}
+	}
+	if m := pureUnicodeRe.FindStringSubmatch(s); len(m) == 3 {
+		frac, ok := unicodeFractions[[]rune(m[1])[0]]
+		if ok {
+			return frac, strings.TrimSpace(m[2]), true
+		}
+	}
+	if m := mixedASCIIFracRe.FindStringSubmatch(s); len(m) == 5 {
+		w, e1 := strconv.ParseFloat(m[1], 64)
+		num, e2 := strconv.ParseFloat(m[2], 64)
+		den, e3 := strconv.ParseFloat(m[3], 64)
+		if e1 == nil && e2 == nil && e3 == nil && den != 0 {
+			return w + num/den, strings.TrimSpace(m[4]), true
+		}
+	}
+	if m := pureASCIIFracRe.FindStringSubmatch(s); len(m) == 4 {
+		num, e1 := strconv.ParseFloat(m[1], 64)
+		den, e2 := strconv.ParseFloat(m[2], 64)
+		if e1 == nil && e2 == nil && den != 0 {
+			return num / den, strings.TrimSpace(m[3]), true
+		}
+	}
+	if m := decimalPrefixRe.FindStringSubmatch(s); len(m) == 3 {
+		val, err := strconv.ParseFloat(strings.ReplaceAll(m[1], ",", "."), 64)
+		if err == nil {
+			return val, strings.TrimSpace(m[2]), true
+		}
+	}
+	return 0, s, false
+}
+
+func parseQuantityToken(tok string) (float64, bool) {
+	v, rem, ok := parseLeadingQuantity(strings.TrimSpace(tok))
+	if !ok || rem != "" {
+		return 0, false
+	}
+	return v, true
+}
+
+func normalizeGroupName(s string) string {
+	s = cleanText(s)
+	if s == "" {
+		return ""
+	}
+	runes := []rune(strings.ToLower(s))
+	runes[0] = unicode.ToUpper(runes[0])
+	return string(runes)
+}
+
+func roundFloat(v float64) float64 {
+	return math.Round(v*1000) / 1000
+}
+
+func formatNum(v float64) string {
+	return strconv.FormatFloat(roundFloat(v), 'f', -1, 64)
+}
+
+func cleanText(s string) string {
+	s = html.UnescapeString(s)
+	s = strings.ReplaceAll(s, "\u00a0", " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+var brRe = regexp.MustCompile(`(?i)<br\s*/?>`)
+var tagRe = regexp.MustCompile(`<[^>]+>`)
+
+func splitBR(rawHTML string) []string {
+	return brRe.Split(rawHTML, -1)
+}
+
+func stripTags(s string) string {
+	return tagRe.ReplaceAllString(s, " ")
+}

@@ -1,0 +1,39 @@
+services:
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      LISTEN_ADDR: ":8080"
+      DB_PATH: "/data/shoplist.db"
+      FCM_DEBOUNCE_WINDOW: "${FCM_DEBOUNCE_WINDOW:-7s}"
+      FIREBASE_CREDENTIALS_FILE: "${FIREBASE_CREDENTIALS_FILE:-}"
+      FIREBASE_CREDENTIALS_JSON: "${FIREBASE_CREDENTIALS_JSON:-}"
+    volumes:
+      - shoplist_data:/data
+      # Opcjonalnie zamontuj plik konta usługi Firebase:
+      # - ./firebase-service-account.json:/secrets/firebase.json:ro
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:alpine
+    restart: unless-stopped
+    depends_on:
+      - server
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: "${DOMAIN:-localhost}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  shoplist_data:
+  caddy_data:
+  caddy_config:
