@@ -386,7 +386,7 @@ func (h *WSHub) detachClient(c *wsClient) {
 	}
 }
 
-// ServeConn validates Origin & connection limits, upgrades to WebSocket, and manages lifecycle.
+// ServeConn validates Origin & connection limits, clears HTTP server deadlines, upgrades to WebSocket, and manages lifecycle.
 func (h *WSHub) ServeConn(w http.ResponseWriter, r *http.Request, userID, deviceID, clientIP string) {
 	if !h.IsOriginAllowed(r) {
 		http.Error(w, `{"error":{"code":"FORBIDDEN","message":"Origin not allowed."}}`, http.StatusForbidden)
@@ -398,6 +398,12 @@ func (h *WSHub) ServeConn(w http.ResponseWriter, r *http.Request, userID, device
 		return
 	}
 	defer h.releaseSlot(userID, clientIP)
+
+	// Clear http.Server ReadTimeout/WriteTimeout deadlines before Hijack so long-lived WS connections
+	// are governed solely by our ping/pong and write timeouts.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin already verified explicitly above

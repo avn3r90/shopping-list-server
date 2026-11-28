@@ -21,7 +21,7 @@ import (
 	"shoplist-server/internal/sync"
 )
 
-var Version = "0.0.1"
+var Version = "0.0.2"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

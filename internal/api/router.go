@@ -122,6 +122,9 @@ func NewRouter(deps RouterDeps) http.Handler {
 			}
 
 			if err != nil {
+				if deps.Logger != nil {
+					deps.Logger.Warn("audit_auth_failed", "client_ip", trusted.ClientIP(r), "path", r.URL.Path, "reason", err.Error(), "request_id", RequestIDFromContext(r.Context()))
+				}
 				switch {
 				case errors.Is(err, store.ErrTokenRevoked):
 					WriteError(w, r, http.StatusUnauthorized, "TOKEN_REVOKED", "Device token has been revoked.", nil)
@@ -131,6 +134,9 @@ func NewRouter(deps RouterDeps) http.Handler {
 					WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication failed.", nil)
 				}
 				return
+			}
+			if device.LastSeenAt == nil || time.Since(*device.LastSeenAt) > 30*time.Second {
+				_ = deps.Store.TouchDeviceLastSeen(r.Context(), device.ID, time.Now())
 			}
 			deps.WSHandler(w, r, user.ID, device.ID, trusted.ClientIP(r))
 		})))

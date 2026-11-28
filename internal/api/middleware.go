@@ -246,9 +246,37 @@ func (rl *RateLimiter) WithFailureLockout(maxFailures int, lockout time.Duration
 	return rl
 }
 
+const maxLimiterEntries = 10000
+
+func (rl *RateLimiter) pruneLocked(now time.Time) {
+	if len(rl.buckets) > maxLimiterEntries {
+		for k, b := range rl.buckets {
+			if now.Sub(b.lastTime) > 15*time.Minute {
+				delete(rl.buckets, k)
+			}
+		}
+		if len(rl.buckets) > maxLimiterEntries {
+			for k := range rl.buckets {
+				delete(rl.buckets, k)
+				if len(rl.buckets) <= maxLimiterEntries/2 {
+					break
+				}
+			}
+		}
+	}
+	if len(rl.failures) > maxLimiterEntries {
+		for k, fs := range rl.failures {
+			if now.After(fs.blockedUntil) && now.Sub(fs.windowStart) > rl.lockoutDur {
+				delete(rl.failures, k)
+			}
+		}
+	}
+}
+
 func (rl *RateLimiter) Allow(key string, now time.Time) (bool, time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	rl.pruneLocked(now)
 
 	if fs, ok := rl.failures[key]; ok && now.Before(fs.blockedUntil) {
 		return false, fs.blockedUntil.Sub(now)

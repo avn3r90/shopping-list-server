@@ -102,7 +102,7 @@ func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, li
 		return nil, fmt.Errorf("read sync_state: %w", err)
 	}
 
-	if since < minAvailable {
+	if since < minAvailable || since > currentVersion {
 		return nil, ErrSyncResetRequired
 	}
 

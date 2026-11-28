@@ -227,7 +227,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*RecipeImport, erro
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRecipeURL, err)
 	}
-	req.Header.Set("User-Agent", "ShoplistServer/0.0.1 (+https://git.ez/fi9o/shopping-list)")
+	req.Header.Set("User-Agent", "ShoplistServer/0.0.2 (+https://git.ez/fi9o/shopping-list)")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
 
 	resp, err := f.client.Do(req)
