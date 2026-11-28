@@ -28,6 +28,27 @@ server/
 └── .env.example
 ```
 
+## Gotowe binarki (Raspberry Pi Zero 2 / Linux)
+
+W katalogu `server/` znajdują się gotowe statyczne binarki Linuksa (`CGO_ENABLED=0`), dzięki czemu na Raspberry Pi Zero 2 nie trzeba instalować Go ani kompilować ze źródeł:
+
+- `shoplist-server-linux-arm64` — Raspberry Pi Zero 2 W (Raspberry Pi OS **64-bit** / `aarch64`)
+- `shoplist-server-linux-armv7` — Raspberry Pi Zero 2 W (Raspberry Pi OS **32-bit** / `armv7l`)
+- `shoplist-server-linux-amd64` — serwery x86_64
+
+Domyślny `Dockerfile` automatycznie wybiera właściwą binarkę dla architektury hosta na `alpine:latest` (budowa trwa kilka sekund). Jeśli wolisz zbudować obraz ze źródeł, użyj `Dockerfile.source`.
+
+### Uruchomienie bezpośrednio na Raspberry Pi Zero 2 (bez Dockera)
+
+```bash
+# Dla RPi OS 64-bit:
+chmod +x ./shoplist-server-linux-arm64
+./shoplist-server-linux-arm64 invite create
+./shoplist-server-linux-arm64 serve --addr :8080 --db ./data/shoplist.db
+```
+
+*(Dla RPi OS 32-bit użyj analogicznie `./shoplist-server-linux-armv7`).*
+
 ## Uruchomienie w Dockerze (zalecane)
 
 1. Skopiuj plik konfiguracji środowiskowej:

@@ -20,6 +20,8 @@ import (
 	"shoplist-server/internal/sync"
 )
 
+var Version = "0.0.1"
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -28,6 +30,10 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && (args[0] == "version" || args[0] == "--version" || args[0] == "-v") {
+		fmt.Printf("shoplist-server %s\n", Version)
+		return nil
+	}
 	if len(args) > 0 && args[0] == "invite" {
 		return runInviteCLI(args[1:])
 	}
