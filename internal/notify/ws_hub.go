@@ -194,7 +194,11 @@ func (h *WSHub) IsOriginAllowed(r *http.Request) bool {
 // NotifyChange implements sync.ChangeObserver, coalescing bursts within Debounce before broadcasting.
 func (h *WSHub) NotifyChange(version int64, originDeviceID string, listIDs []string) {
 	if h.cfg.Debounce == 0 {
-		h.broadcast(version, []string{originDeviceID}, listIDs)
+		origins := []string{}
+		if originDeviceID != "" {
+			origins = []string{originDeviceID}
+		}
+		h.broadcast(version, origins, listIDs)
 		return
 	}
 

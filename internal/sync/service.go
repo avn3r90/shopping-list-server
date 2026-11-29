@@ -85,3 +85,17 @@ func (s *Service) AddListMember(ctx context.Context, listID, actorUserID, actorD
 	}
 	return nil
 }
+
+// PruneExpiredLists soft-deletes expired inactive lists and notifies observers (WS only, empty originDeviceID).
+func (s *Service) PruneExpiredLists(ctx context.Context, ttl time.Duration) (store.ExpiredListsResult, error) {
+	res, err := s.store.PruneExpiredLists(ctx, ttl, s.now())
+	if err != nil {
+		return res, err
+	}
+	if len(res.ExpiredListIDs) > 0 {
+		for _, obs := range s.observers {
+			obs.NotifyChange(res.CurrentVersion, "", res.ExpiredListIDs)
+		}
+	}
+	return res, nil
+}

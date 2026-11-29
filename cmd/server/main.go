@@ -46,6 +46,8 @@ func run(args []string) error {
 			return runListCLI(args[1:])
 		case "prune":
 			return runPruneCLI(args[1:])
+		case "prune-lists":
+			return runPruneListsCLI(args[1:])
 		case "serve":
 			args = args[1:]
 		}
@@ -150,6 +152,7 @@ func runServe(args []string) error {
 	defer stop()
 
 	startInactivityPruner(sigCtx, st, logger)
+	startExpiredListPruner(sigCtx, syncSvc, logger)
 
 	select {
 	case err := <-errCh:
@@ -527,6 +530,78 @@ func startInactivityPruner(ctx context.Context, st *store.Store, logger *slog.Lo
 				"ttl", ttl.String(),
 				"deleted_devices", res.DeletedDevices,
 				"deleted_users", res.DeletedUsers,
+			)
+		}
+	}
+
+	runOnce()
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runOnce()
+			}
+		}
+	}()
+}
+
+func defaultExpiredListTTL() time.Duration {
+	if raw := os.Getenv("EXPIRED_LIST_TTL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 3 * time.Hour
+}
+
+func runPruneListsCLI(args []string) error {
+	fs := flag.NewFlagSet("prune-lists", flag.ContinueOnError)
+	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+	ttl := fs.Duration("ttl", defaultExpiredListTTL(), "List expiration TTL (default 3h)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := openStore(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	res, err := st.PruneExpiredLists(context.Background(), *ttl, time.Now())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Pruned expired lists (ttl=%s): expired_count=%d current_version=%d\n",
+		ttl.String(), len(res.ExpiredListIDs), res.CurrentVersion)
+	return nil
+}
+
+func startExpiredListPruner(ctx context.Context, syncSvc *sync.Service, logger *slog.Logger) {
+	ttl := defaultExpiredListTTL()
+	interval := 5 * time.Minute
+	if raw := os.Getenv("EXPIRED_LIST_INTERVAL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			interval = d
+		}
+	}
+
+	runOnce := func() {
+		pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		res, err := syncSvc.PruneExpiredLists(pruneCtx, ttl)
+		if err != nil {
+			logger.Error("expired_list_prune_failed", "err", err)
+			return
+		}
+		if len(res.ExpiredListIDs) > 0 {
+			logger.Info("audit_lists_expired",
+				"ttl", ttl.String(),
+				"expired_count", len(res.ExpiredListIDs),
+				"current_version", res.CurrentVersion,
 			)
 		}
 	}

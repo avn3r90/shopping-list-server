@@ -88,6 +88,11 @@ type FromRecipeOutput struct {
 	Replayed       bool           `json:"-"`
 }
 
+type ExpiredListsResult struct {
+	CurrentVersion int64
+	ExpiredListIDs []string
+}
+
 // GetSyncDelta returns changes strictly newer than since for lists the user is a member of.
 func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, limit int, now time.Time) (*SyncDelta, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -640,6 +645,106 @@ func (s *Store) ListAuthorizedUserIDsForLists(ctx context.Context, listIDs []str
 	return allowed, rows.Err()
 }
 
+// PruneExpiredLists soft-deletes non-default lists that have zero active unchecked items
+// and whose last activity (list or any item update, including deleted items) is older than ttl.
+func (s *Store) PruneExpiredLists(ctx context.Context, ttl time.Duration, now time.Time) (ExpiredListsResult, error) {
+	var out ExpiredListsResult
+	nowUTC := now.UTC().Truncate(time.Millisecond)
+	nowStr := FormatTime(nowUTC)
+	cutoff := nowUTC.Add(-ttl)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return out, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT sl.id,
+		       sl.updated_at,
+		       COALESCE((SELECT MAX(si.updated_at) FROM shopping_items si WHERE si.list_id = sl.id), sl.updated_at) AS max_item_upd
+		FROM shopping_lists sl
+		WHERE sl.deleted = 0
+		  AND sl.id != ?
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM shopping_items si
+		      WHERE si.list_id = sl.id
+		        AND si.deleted = 0
+		        AND si.checked = 0
+		  )
+	`, DefaultShoppingListID)
+	if err != nil {
+		return out, fmt.Errorf("query candidate expired lists: %w", err)
+	}
+
+	var toExpire []string
+	for rows.Next() {
+		var listID, listUpdStr, itemMaxStr string
+		if err := rows.Scan(&listID, &listUpdStr, &itemMaxStr); err != nil {
+			_ = rows.Close()
+			return out, err
+		}
+		listUpd, err := ParseTime(listUpdStr)
+		if err != nil {
+			_ = rows.Close()
+			return out, fmt.Errorf("parse list updated_at: %w", err)
+		}
+		itemMax, err := ParseTime(itemMaxStr)
+		if err != nil {
+			_ = rows.Close()
+			return out, fmt.Errorf("parse item max updated_at: %w", err)
+		}
+		lastActivity := listUpd
+		if itemMax.After(lastActivity) {
+			lastActivity = itemMax
+		}
+		if !lastActivity.After(cutoff) {
+			toExpire = append(toExpire, listID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return out, err
+	}
+	_ = rows.Close()
+
+	if len(toExpire) == 0 {
+		return out, nil
+	}
+
+	var currentVersion int64
+	if err := tx.QueryRowContext(ctx, `SELECT current_version FROM sync_state WHERE id = 1`).Scan(&currentVersion); err != nil {
+		return out, fmt.Errorf("read sync_state: %w", err)
+	}
+
+	for _, listID := range toExpire {
+		currentVersion++
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE shopping_lists
+			SET deleted = 1,
+			    updated_at = ?,
+			    updated_by_user_id = ?,
+			    updated_by_device_id = ?,
+			    version = ?
+			WHERE id = ?
+		`, nowStr, SystemCreatorID, SystemCreatorID, currentVersion, listID); err != nil {
+			return out, fmt.Errorf("expire list %s: %w", listID, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET current_version = ? WHERE id = 1`, currentVersion); err != nil {
+		return out, fmt.Errorf("update sync_state: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return out, fmt.Errorf("commit expired lists: %w", err)
+	}
+
+	out.CurrentVersion = currentVersion
+	out.ExpiredListIDs = toExpire
+	return out, nil
+}
+
 func (s *Store) processSingleMutation(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -742,6 +847,9 @@ func (s *Store) processSingleMutation(
 		}, rec.ID, true, nil
 
 	case "list_delete":
+		if m.EntityID == DefaultShoppingListID {
+			return reject("FORBIDDEN", "default list cannot be deleted"), "", false, nil
+		}
 		existing, found, err := getListTx(ctx, tx, m.EntityID)
 		if err != nil {
 			return MutationResult{}, "", false, err

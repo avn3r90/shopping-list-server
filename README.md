@@ -101,6 +101,9 @@ docker compose exec server /usr/local/bin/server user delete <USER_UUID>
 # Ręczne czyszczenie nieaktywnych kont i urządzeń (domyślnie automatycznie co 6h po 60 dniach bez użycia)
 docker compose exec server /usr/local/bin/server prune
 
+# Ręczne wygaszenie starych pustych/wykreślonych list (domyślnie automatycznie co 5m po 3h bez aktywności)
+docker compose exec server /usr/local/bin/server prune-lists
+
 # Udostępnienie listy innemu użytkownikowi
 docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <USER_UUID>
 ```
@@ -189,6 +192,8 @@ go run ./cmd/server serve --addr :8080 --db ./data/shoplist.db
 | `WS_ALLOWED_ORIGINS` | *(puste)* | Dozwolone nagłówki `Origin` dla `/api/v1/ws` |
 | `INACTIVITY_TTL` | `1440h` (60 dni) | Czas bezczynności, po którym nieaktywne urządzenia i użytkownicy są automatycznie usuwani |
 | `INACTIVITY_PRUNE_INTERVAL` | `6h` | Częstotliwość automatycznego czyszczenia nieaktywnych kont i urządzeń |
+| `EXPIRED_LIST_TTL` | `3h` | Czas bez aktywnych niewykreślonych produktów i bez zmian, po którym listy (poza stałą `"Zakupy"`) wygasają |
+| `EXPIRED_LIST_INTERVAL` | `5m` | Częstotliwość sprawdzania wygasłych list |
 | `FCM_DEBOUNCE_WINDOW` | `7s` | Okno grupowania zmian przed wysłaniem pusha FCM |
 | `FIREBASE_CREDENTIALS_FILE` | *(puste)* | Ścieżka do JSON klucza konta usługi Firebase (`:ro`) |
 | `FIREBASE_CREDENTIALS_JSON` | *(puste)* | Zawartość JSON klucza konta usługi Firebase |

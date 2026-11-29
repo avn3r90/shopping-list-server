@@ -208,7 +208,7 @@ func TestWSHubBroadcastIDORAndAuthorExclusion(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatalf("timed out waiting for c2 sync_available")
 	}
-	if msg.Type != "sync_available" || msg.Version != 4 || len(msg.OriginDeviceIDs) != 1 {
+	if msg.Type != "sync_available" || msg.Version != 5 || len(msg.OriginDeviceIDs) != 1 {
 		t.Fatalf("unexpected ws msg: %+v", msg)
 	}
 
@@ -258,7 +258,7 @@ func TestWSHubPingPongAndCleanClose(t *testing.T) {
 }
 
 func TestWSHubSharedHouseholdBroadcast(t *testing.T) {
-	_, _, srv, _, _, tok1, tok2 := setupWSServer(t, true, 30*time.Second, 15*time.Second, 15*time.Millisecond)
+	st, hub, srv, _, _, tok1, tok2 := setupWSServer(t, true, 30*time.Second, 15*time.Second, 15*time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -282,7 +282,37 @@ func TestWSHubSharedHouseholdBroadcast(t *testing.T) {
 	if err := json.Unmarshal(msgBytes, &msg); err != nil {
 		t.Fatal(err)
 	}
-	if msg.Type != "sync_available" || msg.Version != 1 {
+	if msg.Type != "sync_available" || msg.Version != 2 {
 		t.Fatalf("unexpected shared ws msg: %+v", msg)
+	}
+
+	// Verify system-originated expiration notifies WS (with origin_device_ids: []) without sending FCM.
+	fcmSender := &fakeFCMSender{}
+	fcm := notify.NewFCMNotifier(notify.FCMNotifierConfig{
+		Store: st, Sender: fcmSender, WSPresence: hub, Window: 15 * time.Millisecond,
+	})
+	defer fcm.Close()
+
+	syncSvc := sync.NewService(st, hub, fcm)
+	expRes, err := syncSvc.PruneExpiredLists(ctx, 0) // ttl=0 expires newListID immediately (empty)
+	if err != nil || len(expRes.ExpiredListIDs) != 1 {
+		t.Fatalf("expected 1 expired list, got %+v err=%v", expRes, err)
+	}
+
+	_, expBytes, err := c2.Read(ctx)
+	if err != nil {
+		t.Fatalf("c2 read expired broadcast: %v", err)
+	}
+	var expMsg notify.SyncAvailableMessage
+	if err := json.Unmarshal(expBytes, &expMsg); err != nil {
+		t.Fatal(err)
+	}
+	if expMsg.Type != "sync_available" || expMsg.Version != expRes.CurrentVersion || len(expMsg.OriginDeviceIDs) != 0 {
+		t.Fatalf("unexpected expired ws msg: %+v", expMsg)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if len(fcmSender.Messages()) != 0 {
+		t.Fatalf("expected 0 FCM pushes on system list expiration, got %d", len(fcmSender.Messages()))
 	}
 }

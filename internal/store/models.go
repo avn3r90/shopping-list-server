@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-const TimestampFormat = "2006-01-02T15:04:05.000Z"
+const (
+	TimestampFormat       = "2006-01-02T15:04:05.000Z"
+	DefaultShoppingListID = "00000000-0000-4000-8000-000000000100"
+)
 
 var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 

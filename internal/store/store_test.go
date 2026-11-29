@@ -197,8 +197,8 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply initial: %v", err)
 	}
-	if out1.CurrentVersion != 2 || !out1.Changed {
-		t.Fatalf("expected version 2, got %d", out1.CurrentVersion)
+	if out1.CurrentVersion != 3 || !out1.Changed {
+		t.Fatalf("expected version 3 (after default Zakupy v1), got %d", out1.CurrentVersion)
 	}
 
 	// Share listID with u2 so u2 can collaborate on this list.
@@ -228,11 +228,11 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply partial idempotency: %v", err)
 	}
-	if outIdem.Results[0].Status != "already_applied" || outIdem.Results[0].Version != 1 {
-		t.Fatalf("expected already_applied v1, got %+v", outIdem.Results[0])
+	if outIdem.Results[0].Status != "already_applied" || outIdem.Results[0].Version != 2 {
+		t.Fatalf("expected already_applied v2, got %+v", outIdem.Results[0])
 	}
-	if outIdem.Results[1].Status != "applied" || outIdem.CurrentVersion != 3 {
-		t.Fatalf("expected mut3 applied v3, got %+v", outIdem)
+	if outIdem.Results[1].Status != "applied" || outIdem.CurrentVersion != 4 {
+		t.Fatalf("expected mut3 applied v4, got %+v", outIdem)
 	}
 
 	// 3. Conflict: device 2 sends older edit -> conflict_lost.
@@ -249,7 +249,7 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply conflict_lost: %v", err)
 	}
-	if outLost.Results[0].Status != "conflict_lost" || outLost.CurrentVersion != 3 {
+	if outLost.Results[0].Status != "conflict_lost" || outLost.CurrentVersion != 4 {
 		t.Fatalf("expected conflict_lost and version unchanged, got %+v", outLost)
 	}
 
@@ -267,8 +267,8 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("delete item: %v", err)
 	}
-	if outDel.Results[0].Status != "applied" || outDel.CurrentVersion != 4 {
-		t.Fatalf("expected applied v4, got %+v", outDel)
+	if outDel.Results[0].Status != "applied" || outDel.CurrentVersion != 5 {
+		t.Fatalf("expected applied v5, got %+v", outDel)
 	}
 
 	mut6 := "66666666-6666-4666-8666-666666666666"
@@ -284,8 +284,8 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restore item: %v", err)
 	}
-	if outRestore.Results[0].Status != "applied" || outRestore.CurrentVersion != 5 {
-		t.Fatalf("expected applied v5 restore, got %+v", outRestore)
+	if outRestore.Results[0].Status != "applied" || outRestore.CurrentVersion != 6 {
+		t.Fatalf("expected applied v6 restore, got %+v", outRestore)
 	}
 	restored := outRestore.Results[0].Record.(store.ShoppingItem)
 	if restored.Deleted {
@@ -311,7 +311,7 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 		t.Fatalf("expected applied tombstone, got %+v", outTomb.Results[0])
 	}
 
-	// 6. Pagination in GetSyncDelta: total versions 1..6 (list=1, item2=3, item1=5, unknownItem=6 -> 4 unique records).
+	// 6. Pagination in GetSyncDelta: total 5 records (Zakupy=1, list=2, item2=4, item1=6, unknownItem=7).
 	page1, err := st.GetSyncDelta(ctx, u1.ID, 0, 2, t0.Add(30*time.Second))
 	if err != nil {
 		t.Fatalf("get delta page1: %v", err)
@@ -323,8 +323,8 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get delta page2: %v", err)
 	}
-	if page2.HasMore || page2.NextSince != 6 || len(page2.Lists)+len(page2.Items) != 2 {
-		t.Fatalf("expected page2 with remaining 2 records and has_more=false, got %+v", page2)
+	if page2.HasMore || page2.NextSince != 7 || len(page2.Lists)+len(page2.Items) != 3 {
+		t.Fatalf("expected page2 with remaining 3 records and has_more=false, got %+v", page2)
 	}
 }
 
@@ -541,8 +541,8 @@ func TestSharedHouseholdCollaborationAndLateJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(deltaU2.Lists) != 1 || len(deltaU2.Items) != 1 || len(deltaU2.Members) != 2 {
-		t.Fatalf("expected u2 to see shared list, item, and 2 members, got %+v", deltaU2)
+	if len(deltaU2.Lists) != 2 || len(deltaU2.Items) != 1 || len(deltaU2.Members) != 2 {
+		t.Fatalf("expected u2 to see Zakupy + Domowe (2 lists), 1 item, and 2 members, got %+v", deltaU2)
 	}
 
 	// u2 checks off the item created by u1
@@ -568,8 +568,153 @@ func TestSharedHouseholdCollaborationAndLateJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(deltaU3.Lists) != 1 || len(deltaU3.Items) != 1 || len(deltaU3.Members) != 3 {
-		t.Fatalf("expected late joiner u3 to see existing list, item, and 3 members, got %+v", deltaU3)
+	if len(deltaU3.Lists) != 2 || len(deltaU3.Items) != 1 || len(deltaU3.Members) != 3 {
+		t.Fatalf("expected late joiner u3 to see Zakupy + Domowe, item, and 3 members, got %+v", deltaU3)
+	}
+}
+
+func TestDefaultListZakupyAndDeleteProtection(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	u1, d1, _ := createUserAndDevice(t, st, "Tomek", "admin", "Phone1")
+	delta, err := st.GetSyncDelta(ctx, u1.ID, 0, 100, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delta.Lists) != 1 || delta.Lists[0].ID != store.DefaultShoppingListID || delta.Lists[0].Name != "Zakupy" || delta.Lists[0].Deleted {
+		t.Fatalf("expected permanent Zakupy default list, got %+v", delta.Lists)
+	}
+
+	// Attempt to delete Zakupy -> must be rejected with FORBIDDEN.
+	out, err := st.ApplyMutations(ctx, u1.ID, d1.ID, now, []store.MutationInput{
+		{
+			MutationID: "99999999-9999-4999-8999-999999999991",
+			Type:       "list_delete",
+			EntityID:   store.DefaultShoppingListID,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Results[0].Status != "rejected" || out.Results[0].Error == nil || out.Results[0].Error.Code != "FORBIDDEN" {
+		t.Fatalf("expected FORBIDDEN rejecting list_delete on Zakupy, got %+v", out.Results[0])
+	}
+
+	// Deleting the only user must NOT delete Zakupy.
+	if err := st.DeleteUser(ctx, u1.ID); err != nil {
+		t.Fatal(err)
+	}
+	u2, _, _ := createUserAndDevice(t, st, "Ania", "member", "Phone2")
+	delta2, err := st.GetSyncDelta(ctx, u2.ID, 0, 100, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delta2.Lists) != 1 || delta2.Lists[0].ID != store.DefaultShoppingListID || delta2.Lists[0].Deleted {
+		t.Fatalf("expected Zakupy to survive DeleteUser, got %+v", delta2.Lists)
+	}
+}
+
+func TestPruneExpiredLists3Hours(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	u1, d1, _ := createUserAndDevice(t, st, "Tomek", "admin", "Phone1")
+
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-4 * time.Hour)
+	recentTime := now.Add(-1 * time.Hour)
+
+	listEmptyOld := "10000000-0000-4000-8000-000000000001"
+	listCheckedOld := "20000000-0000-4000-8000-000000000002"
+	listUncheckedOld := "30000000-0000-4000-8000-000000000003"
+	listDeletedItemRecent := "40000000-0000-4000-8000-000000000004"
+
+	// Create 4 lists at oldTime (4h ago) plus items
+	_, err := st.ApplyMutations(ctx, u1.ID, d1.ID, now, []store.MutationInput{
+		{
+			MutationID: "00000001-0000-4000-8000-000000000001",
+			Type:       "list_upsert",
+			EntityID:   listEmptyOld,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Pusta stara", "sort_order": 1}),
+		},
+		{
+			MutationID: "00000002-0000-4000-8000-000000000002",
+			Type:       "list_upsert",
+			EntityID:   listCheckedOld,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Wykreślona stara", "sort_order": 2}),
+		},
+		{
+			MutationID: "00000003-0000-4000-8000-000000000003",
+			Type:       "item_upsert",
+			EntityID:   "aaaaaaaa-0000-4000-8000-000000000001",
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"list_id": listCheckedOld, "name": "chleb", "checked": true}),
+		},
+		{
+			MutationID: "00000004-0000-4000-8000-000000000004",
+			Type:       "list_upsert",
+			EntityID:   listUncheckedOld,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Niekupiona stara", "sort_order": 3}),
+		},
+		{
+			MutationID: "00000005-0000-4000-8000-000000000005",
+			Type:       "item_upsert",
+			EntityID:   "aaaaaaaa-0000-4000-8000-000000000002",
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"list_id": listUncheckedOld, "name": "mleko", "checked": false}),
+		},
+		{
+			MutationID: "00000006-0000-4000-8000-000000000006",
+			Type:       "list_upsert",
+			EntityID:   listDeletedItemRecent,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Niedawno wyczyszczona", "sort_order": 4}),
+		},
+		{
+			MutationID: "00000007-0000-4000-8000-000000000007",
+			Type:       "item_delete",
+			EntityID:   "aaaaaaaa-0000-4000-8000-000000000003",
+			UpdatedAt:  store.FormatTime(recentTime), // deleted 1h ago resets 3h clock!
+			Payload:    mustRaw(t, map[string]any{"list_id": listDeletedItemRecent}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.PruneExpiredLists(ctx, 3*time.Hour, now)
+	if err != nil {
+		t.Fatalf("PruneExpiredLists error: %v", err)
+	}
+	if len(res.ExpiredListIDs) != 2 {
+		t.Fatalf("expected exactly 2 expired lists (emptyOld + checkedOld), got %+v", res.ExpiredListIDs)
+	}
+
+	delta, err := st.GetSyncDelta(ctx, u1.ID, 0, 100, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]store.ShoppingList)
+	for _, l := range delta.Lists {
+		byID[l.ID] = l
+	}
+	if byID[store.DefaultShoppingListID].Deleted {
+		t.Fatalf("Zakupy must NEVER expire")
+	}
+	if !byID[listEmptyOld].Deleted || !byID[listCheckedOld].Deleted {
+		t.Fatalf("expected listEmptyOld and listCheckedOld to be soft-deleted")
+	}
+	if byID[listUncheckedOld].Deleted {
+		t.Fatalf("listUncheckedOld has active unchecked item and must NOT expire")
+	}
+	if byID[listDeletedItemRecent].Deleted {
+		t.Fatalf("listDeletedItemRecent had item_delete 1h ago and must NOT expire yet")
 	}
 }
 
@@ -606,8 +751,8 @@ func TestIsolatedModeAddListMemberBumpsVersionForExistingUser(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// u2 creates list L2 (v3), so u2's sync cursor advances to since=3 (L1 was at v1, v2 < 3)
-	if _, err := st.ApplyMutations(ctx, u2.ID, d2.ID, now.Add(time.Second), []store.MutationInput{
+	// u2 creates list L2 (v4), so u2's sync cursor advances to since=4 (L1 was at v2, v3 < 4)
+	outL2, err := st.ApplyMutations(ctx, u2.ID, d2.ID, now.Add(time.Second), []store.MutationInput{
 		{
 			MutationID: "33333333-3333-4333-8333-333333333333",
 			Type:       "list_upsert",
@@ -615,17 +760,18 @@ func TestIsolatedModeAddListMemberBumpsVersionForExistingUser(t *testing.T) {
 			UpdatedAt:  store.FormatTime(now.Add(time.Second)),
 			Payload:    mustRaw(t, map[string]any{"name": "L2", "sort_order": 0}),
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Now u1 shares L1 with u2 (whose since is 3) -> versions of L1 & I1 must bump > 3!
+	// Now u1 shares L1 with u2 (whose since is 4) -> versions of L1 & I1 must bump > 4!
 	newVer, added, err := st.AddListMember(ctx, listL1, u1.ID, u2.ID, false, now.Add(2*time.Second))
-	if err != nil || !added || newVer <= 3 {
-		t.Fatalf("expected bumped version > 3, got newVer=%d added=%v err=%v", newVer, added, err)
+	if err != nil || !added || newVer <= outL2.CurrentVersion {
+		t.Fatalf("expected bumped version > %d, got newVer=%d added=%v err=%v", outL2.CurrentVersion, newVer, added, err)
 	}
 
-	deltaU2, err := st.GetSyncDelta(ctx, u2.ID, 3, 100, now.Add(2*time.Second))
+	deltaU2, err := st.GetSyncDelta(ctx, u2.ID, outL2.CurrentVersion, 100, now.Add(2*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

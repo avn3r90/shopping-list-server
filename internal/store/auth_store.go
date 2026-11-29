@@ -782,14 +782,15 @@ func deleteUserTx(ctx context.Context, tx *sql.Tx, userID string) error {
 		return err
 	}
 
-	// Collect lists owned solely by this user before cascading list_members.
+	// Collect private lists owned solely by this user before cascading list_members (never delete default list).
 	rows, err := tx.QueryContext(ctx, `
 		SELECT list_id
 		FROM list_members
 		WHERE list_id IN (SELECT list_id FROM list_members WHERE user_id = ?)
+		  AND list_id != ?
 		GROUP BY list_id
 		HAVING COUNT(*) = 1
-	`, userID)
+	`, userID, DefaultShoppingListID)
 	if err != nil {
 		return fmt.Errorf("find private lists: %w", err)
 	}

@@ -116,8 +116,9 @@ func NewFCMNotifier(cfg FCMNotifierConfig) *FCMNotifier {
 }
 
 // NotifyChange implements sync.ChangeObserver, coalescing changes into a single push per window.
+// System-originated maintenance changes (originDeviceID == "") do not trigger high-priority FCM pushes.
 func (n *FCMNotifier) NotifyChange(version int64, originDeviceID string, listIDs []string) {
-	if n.sender == nil {
+	if n.sender == nil || originDeviceID == "" {
 		return
 	}
 

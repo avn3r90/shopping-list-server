@@ -230,7 +230,7 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &syncResp); err != nil {
 		t.Fatal(err)
 	}
-	if syncResp.CurrentVersion != 2 || len(syncResp.Lists) != 1 || len(syncResp.Items) != 1 || len(syncResp.Members) != 2 {
+	if syncResp.CurrentVersion != 3 || len(syncResp.Lists) != 2 || len(syncResp.Items) != 1 || len(syncResp.Members) != 2 {
 		t.Fatalf("unexpected sync delta: %+v", syncResp)
 	}
 
@@ -561,8 +561,8 @@ func TestSharedHouseholdEndToEnd(t *testing.T) {
 	rec = doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", userB.DeviceToken, nil)
 	var deltaB store.SyncDelta
 	_ = json.Unmarshal(rec.Body.Bytes(), &deltaB)
-	if len(deltaB.Lists) != 1 || len(deltaB.Items) != 1 || len(deltaB.Members) != 2 {
-		t.Fatalf("expected userB to receive shared list/item/members in /sync, got %+v", deltaB)
+	if len(deltaB.Lists) != 2 || len(deltaB.Items) != 1 || len(deltaB.Members) != 2 {
+		t.Fatalf("expected userB to receive Zakupy + Domowa (2 lists), 1 item, and 2 members in /sync, got %+v", deltaB)
 	}
 
 	// User C joins later -> automatically gets existing lists/items via since=0
@@ -574,7 +574,27 @@ func TestSharedHouseholdEndToEnd(t *testing.T) {
 	rec = doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", userC.DeviceToken, nil)
 	var deltaC store.SyncDelta
 	_ = json.Unmarshal(rec.Body.Bytes(), &deltaC)
-	if len(deltaC.Lists) != 1 || len(deltaC.Items) != 1 || len(deltaC.Members) != 3 {
-		t.Fatalf("expected late userC to receive shared list/item and 3 members, got %+v", deltaC)
+	if len(deltaC.Lists) != 2 || len(deltaC.Items) != 1 || len(deltaC.Members) != 3 {
+		t.Fatalf("expected late userC to receive Zakupy + Domowa and 3 members, got %+v", deltaC)
+	}
+
+	// Cannot delete default list Zakupy via API
+	rec = doJSON(t, router, http.MethodPost, "/api/v1/changes", userA.DeviceToken, map[string]any{
+		"mutations": []map[string]any{
+			{
+				"mutation_id": "99999999-9999-4999-8999-999999999999",
+				"type":        "list_delete",
+				"entity_id":   store.DefaultShoppingListID,
+				"updated_at":  nowStr,
+				"payload":     map[string]any{},
+			},
+		},
+	})
+	var delDefaultResp struct {
+		Results []store.MutationResult `json:"results"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &delDefaultResp)
+	if delDefaultResp.Results[0].Status != "rejected" || delDefaultResp.Results[0].Error == nil || delDefaultResp.Results[0].Error.Code != "FORBIDDEN" {
+		t.Fatalf("expected FORBIDDEN on default list delete, got %+v", delDefaultResp.Results[0])
 	}
 }
