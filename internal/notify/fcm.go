@@ -177,7 +177,7 @@ func (n *FCMNotifier) flush() {
 		return
 	}
 
-	allowedUsers, err := n.store.ListAuthorizedUserIDsForLists(n.ctx, listIDs)
+	allowedByUser, err := n.store.ListAuthorizedUsersByLists(n.ctx, listIDs)
 	if err != nil {
 		n.logger.Error("fcm_authorize_users_failed", "err", err)
 		return
@@ -197,20 +197,31 @@ func (n *FCMNotifier) flush() {
 	ttl := 24 * time.Hour
 	serverTime := store.FormatTime(time.Now())
 	originList := strings.Join(origins, ",")
-	listIDCSV := strings.Join(listIDs, ",")
 	verStr := strconv.FormatInt(batch.version, 10)
 
 	for _, dev := range devices {
 		if dev.FCMToken == nil || *dev.FCMToken == "" {
 			continue
 		}
-		if !allowedUsers[dev.UserID] {
+		userLists := allowedByUser[dev.UserID]
+		if len(userLists) == 0 {
 			continue
 		}
 		if soleAuthor != "" && dev.ID == soleAuthor {
 			continue
 		}
 		if n.wsPresence != nil && n.wsPresence.IsDeviceConnected(dev.ID) {
+			continue
+		}
+
+		// Filter list_ids per recipient user so private list UUIDs never leak in coalesced batches.
+		devListIDs := make([]string, 0, len(listIDs))
+		for _, id := range listIDs {
+			if userLists[id] {
+				devListIDs = append(devListIDs, id)
+			}
+		}
+		if len(devListIDs) == 0 {
 			continue
 		}
 
@@ -224,7 +235,7 @@ func (n *FCMNotifier) flush() {
 			Data: map[string]string{
 				"type":              "sync_available",
 				"version":           verStr,
-				"list_ids":          listIDCSV,
+				"list_ids":          strings.Join(devListIDs, ","),
 				"origin_device_ids": originList,
 				"server_time":       serverTime,
 			},

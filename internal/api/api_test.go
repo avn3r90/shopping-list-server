@@ -598,3 +598,98 @@ func TestSharedHouseholdEndToEnd(t *testing.T) {
 		t.Fatalf("expected FORBIDDEN on default list delete, got %+v", delDefaultResp.Results[0])
 	}
 }
+
+func TestPrivateListsEndToEnd(t *testing.T) {
+	st, router, invA := setupTestServerWithDeps(t, nil) // SharedHousehold = true
+	userA1 := redeemUser(t, router, invA, "Ania", "Ania-Phone")
+
+	// Second device for Ania via link_device
+	recLink := doJSON(t, router, http.MethodPost, "/api/v1/invites", userA1.DeviceToken, map[string]any{
+		"invite_type": "link_device",
+	})
+	if recLink.Code != http.StatusCreated {
+		t.Fatalf("create link_device invite expected 201, got %d: %s", recLink.Code, recLink.Body.String())
+	}
+	var linkInv struct {
+		InviteToken string `json:"invite_token"`
+	}
+	_ = json.Unmarshal(recLink.Body.Bytes(), &linkInv)
+	userA2 := redeemUser(t, router, linkInv.InviteToken, "", "Ania-Tablet")
+
+	_, invB, _ := st.CreateInvite(context.Background(), store.CreateInviteInput{
+		InviteType: "new_user", Role: "member", CreatedBy: store.SystemCreatorID, TTL: time.Hour,
+	}, time.Now())
+	userB := redeemUser(t, router, invB, "Tomek", "Tomek-Phone")
+
+	nowStr := store.FormatTime(time.Now().UTC())
+	privListID := "11111111-1111-4111-8111-111111111111"
+	privItemID := "22222222-2222-4222-8222-222222222222"
+
+	// Ania creates a private list + item on Phone
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/changes", userA1.DeviceToken, map[string]any{
+		"mutations": []map[string]any{
+			{
+				"mutation_id": "aaaaaaaa-1111-4111-8111-111111111111",
+				"type":        "list_upsert",
+				"entity_id":   privListID,
+				"updated_at":  nowStr,
+				"payload":     map[string]any{"name": "Moja tajna", "sort_order": 1, "is_private": true},
+			},
+			{
+				"mutation_id": "bbbbbbbb-2222-4222-8222-222222222222",
+				"type":        "item_upsert",
+				"entity_id":   privItemID,
+				"updated_at":  nowStr,
+				"payload":     map[string]any{"list_id": privListID, "name": "czekolada", "checked": false},
+			},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("changes expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Ania's second device (Tablet) sees the private list + item
+	recSyncA2 := doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", userA2.DeviceToken, nil)
+	var deltaA2 store.SyncDelta
+	_ = json.Unmarshal(recSyncA2.Body.Bytes(), &deltaA2)
+	if len(deltaA2.Lists) != 2 || len(deltaA2.Items) != 1 {
+		t.Fatalf("expected Ania's second device to see Zakupy + private list and 1 item, got lists=%+v items=%+v", deltaA2.Lists, deltaA2.Items)
+	}
+	var foundPriv bool
+	for _, l := range deltaA2.Lists {
+		if l.ID == privListID && l.IsPrivate {
+			foundPriv = true
+		}
+	}
+	if !foundPriv {
+		t.Fatalf("expected IsPrivate=true private list on Ania's Tablet, got %+v", deltaA2.Lists)
+	}
+
+	// Tomek MUST NOT see the private list or its item in /sync
+	recSyncB := doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", userB.DeviceToken, nil)
+	var deltaB store.SyncDelta
+	_ = json.Unmarshal(recSyncB.Body.Bytes(), &deltaB)
+	if len(deltaB.Lists) != 1 || deltaB.Lists[0].ID != store.DefaultShoppingListID || len(deltaB.Items) != 0 {
+		t.Fatalf("expected Tomek to see only Zakupy and 0 items, got lists=%+v items=%+v", deltaB.Lists, deltaB.Items)
+	}
+
+	// Adding Tomek via POST /lists/{id}/members on a private list fails with 403 FORBIDDEN
+	recMem := doJSON(t, router, http.MethodPost, "/api/v1/lists/"+privListID+"/members", userA1.DeviceToken, map[string]any{
+		"user_id": userB.UserID,
+	})
+	if recMem.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 adding member to private list, got %d: %s", recMem.Code, recMem.Body.String())
+	}
+
+	// Late joiner Kasia does not see Ania's private list
+	_, invC, _ := st.CreateInvite(context.Background(), store.CreateInviteInput{
+		InviteType: "new_user", Role: "member", CreatedBy: store.SystemCreatorID, TTL: time.Hour,
+	}, time.Now())
+	userC := redeemUser(t, router, invC, "Kasia", "Kasia-Phone")
+	recSyncC := doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", userC.DeviceToken, nil)
+	var deltaC store.SyncDelta
+	_ = json.Unmarshal(recSyncC.Body.Bytes(), &deltaC)
+	if len(deltaC.Lists) != 1 || deltaC.Lists[0].ID != store.DefaultShoppingListID || len(deltaC.Items) != 0 {
+		t.Fatalf("expected late joiner Kasia to see only Zakupy, got lists=%+v items=%+v", deltaC.Lists, deltaC.Items)
+	}
+}

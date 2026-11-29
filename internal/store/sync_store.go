@@ -42,6 +42,7 @@ type MutationInput struct {
 type ListUpsertPayload struct {
 	Name      string `json:"name"`
 	SortOrder int    `json:"sort_order"`
+	IsPrivate *bool  `json:"is_private"`
 }
 
 type ItemUpsertPayload struct {
@@ -113,7 +114,7 @@ func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, li
 
 	fetchLimit := limit + 1
 	listRows, err := tx.QueryContext(ctx, `
-		SELECT sl.id, sl.name, sl.sort_order, sl.deleted, sl.updated_at, sl.updated_by_user_id, sl.updated_by_device_id, sl.version
+		SELECT sl.id, sl.name, sl.sort_order, sl.is_private, sl.deleted, sl.updated_at, sl.updated_by_user_id, sl.updated_by_device_id, sl.version
 		FROM shopping_lists sl
 		JOIN list_members lm ON lm.list_id = sl.id
 		WHERE lm.user_id = ? AND sl.version > ? AND sl.version <= ?
@@ -126,12 +127,13 @@ func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, li
 	var allLists []ShoppingList
 	for listRows.Next() {
 		var l ShoppingList
-		var delInt int
+		var privInt, delInt int
 		var updStr string
-		if err := listRows.Scan(&l.ID, &l.Name, &l.SortOrder, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version); err != nil {
+		if err := listRows.Scan(&l.ID, &l.Name, &l.SortOrder, &privInt, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version); err != nil {
 			_ = listRows.Close()
 			return nil, fmt.Errorf("scan list delta: %w", err)
 		}
+		l.IsPrivate = privInt != 0
 		l.Deleted = delInt != 0
 		t, err := ParseTime(updStr)
 		if err != nil {
@@ -495,10 +497,14 @@ func (s *Store) AddListMember(ctx context.Context, listID, actorUserID, targetUs
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, found, err := getListTx(ctx, tx, listID); err != nil {
+	list, found, err := getListTx(ctx, tx, listID)
+	if err != nil {
 		return 0, false, err
 	} else if !found {
 		return 0, false, ErrNotFound
+	}
+	if list.IsPrivate {
+		return 0, false, ErrForbidden
 	}
 
 	if !bypassOwnership {
@@ -618,8 +624,21 @@ func (s *Store) RemoveListMember(ctx context.Context, listID, actorUserID, targe
 
 // ListAuthorizedUserIDsForLists returns the set of user IDs that belong to at least one list in listIDs.
 func (s *Store) ListAuthorizedUserIDsForLists(ctx context.Context, listIDs []string) (map[string]bool, error) {
+	byUser, err := s.ListAuthorizedUsersByLists(ctx, listIDs)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[string]bool, len(byUser))
+	for uid := range byUser {
+		allowed[uid] = true
+	}
+	return allowed, nil
+}
+
+// ListAuthorizedUsersByLists returns map[userID]map[listID]bool for memberships on any list in listIDs.
+func (s *Store) ListAuthorizedUsersByLists(ctx context.Context, listIDs []string) (map[string]map[string]bool, error) {
 	if len(listIDs) == 0 {
-		return map[string]bool{}, nil
+		return map[string]map[string]bool{}, nil
 	}
 	placeholders := make([]string, len(listIDs))
 	args := make([]any, len(listIDs))
@@ -627,20 +646,23 @@ func (s *Store) ListAuthorizedUserIDsForLists(ctx context.Context, listIDs []str
 		placeholders[i] = "?"
 		args[i] = id
 	}
-	query := fmt.Sprintf(`SELECT DISTINCT user_id FROM list_members WHERE list_id IN (%s)`, strings.Join(placeholders, ","))
+	query := fmt.Sprintf(`SELECT list_id, user_id FROM list_members WHERE list_id IN (%s)`, strings.Join(placeholders, ","))
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	allowed := make(map[string]bool)
+	allowed := make(map[string]map[string]bool)
 	for rows.Next() {
-		var uid string
-		if err := rows.Scan(&uid); err != nil {
+		var lid, uid string
+		if err := rows.Scan(&lid, &uid); err != nil {
 			return nil, err
 		}
-		allowed[uid] = true
+		if allowed[uid] == nil {
+			allowed[uid] = make(map[string]bool)
+		}
+		allowed[uid][lid] = true
 	}
 	return allowed, rows.Err()
 }
@@ -787,11 +809,15 @@ func (s *Store) processSingleMutation(
 		if len([]rune(name)) < 1 || len([]rune(name)) > 80 {
 			return reject("VALIDATION_ERROR", "list name must be 1..80 characters"), "", false, nil
 		}
+		if m.EntityID == DefaultShoppingListID && p.IsPrivate != nil && *p.IsPrivate {
+			return reject("FORBIDDEN", "default list cannot be private"), "", false, nil
+		}
 
 		existing, found, err := getListTx(ctx, tx, m.EntityID)
 		if err != nil {
 			return MutationResult{}, "", false, err
 		}
+		isPrivate := false
 		if found {
 			ok, err := isListMemberTx(ctx, tx, m.EntityID, userID)
 			if err != nil {
@@ -800,6 +826,10 @@ func (s *Store) processSingleMutation(
 			if !ok {
 				return reject("FORBIDDEN", "access denied for target list"), "", false, nil
 			}
+			if p.IsPrivate != nil && *p.IsPrivate != existing.IsPrivate {
+				return reject("VALIDATION_ERROR", "list privacy cannot be changed after creation"), "", false, nil
+			}
+			isPrivate = existing.IsPrivate
 			if !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
 				return MutationResult{
 					MutationID: m.MutationID,
@@ -810,6 +840,9 @@ func (s *Store) processSingleMutation(
 				}, "", false, nil
 			}
 		} else {
+			if p.IsPrivate != nil && m.EntityID != DefaultShoppingListID {
+				isPrivate = *p.IsPrivate
+			}
 			cnt, err := countActiveListsForUserTx(ctx, tx, userID)
 			if err != nil {
 				return MutationResult{}, "", false, err
@@ -824,6 +857,7 @@ func (s *Store) processSingleMutation(
 			ID:                m.EntityID,
 			Name:              name,
 			SortOrder:         p.SortOrder,
+			IsPrivate:         isPrivate,
 			Deleted:           false,
 			UpdatedAt:         updatedAt,
 			UpdatedByUserID:   userID,
@@ -834,7 +868,7 @@ func (s *Store) processSingleMutation(
 			return MutationResult{}, "", false, err
 		}
 		if !found {
-			if err := s.grantInitialListMembersTx(ctx, tx, rec.ID, userID, nowUTC); err != nil {
+			if err := s.grantInitialListMembersTx(ctx, tx, rec.ID, userID, rec.IsPrivate, nowUTC); err != nil {
 				return MutationResult{}, "", false, err
 			}
 		}
@@ -875,15 +909,18 @@ func (s *Store) processSingleMutation(
 
 		name := ""
 		sortOrder := 0
+		isPrivate := false
 		if found {
 			name = existing.Name
 			sortOrder = existing.SortOrder
+			isPrivate = existing.IsPrivate
 		}
 		*currentVersion++
 		rec := ShoppingList{
 			ID:                m.EntityID,
 			Name:              name,
 			SortOrder:         sortOrder,
+			IsPrivate:         isPrivate,
 			Deleted:           true,
 			UpdatedAt:         updatedAt,
 			UpdatedByUserID:   userID,
@@ -894,7 +931,7 @@ func (s *Store) processSingleMutation(
 			return MutationResult{}, "", false, err
 		}
 		if !found {
-			if err := s.grantInitialListMembersTx(ctx, tx, rec.ID, userID, nowUTC); err != nil {
+			if err := s.grantInitialListMembersTx(ctx, tx, rec.ID, userID, rec.IsPrivate, nowUTC); err != nil {
 				return MutationResult{}, "", false, err
 			}
 		}
@@ -1102,7 +1139,7 @@ func unmarshalStrictJSON(raw []byte, dst any) error {
 	return nil
 }
 
-func (s *Store) grantInitialListMembersTx(ctx context.Context, tx *sql.Tx, listID, ownerUserID string, now time.Time) error {
+func (s *Store) grantInitialListMembersTx(ctx context.Context, tx *sql.Tx, listID, ownerUserID string, isPrivate bool, now time.Time) error {
 	nowStr := FormatTime(now)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
@@ -1110,7 +1147,7 @@ func (s *Store) grantInitialListMembersTx(ctx context.Context, tx *sql.Tx, listI
 	`, listID, ownerUserID, nowStr); err != nil {
 		return err
 	}
-	if s.sharedHousehold {
+	if s.sharedHousehold && !isPrivate {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
 			SELECT ?, id, 'member', ? FROM users WHERE disabled = 0 AND id != ?
@@ -1164,19 +1201,20 @@ func lwwWins(inTime time.Time, inDeviceID string, curTime time.Time, curDeviceID
 
 func getListTx(ctx context.Context, tx *sql.Tx, id string) (ShoppingList, bool, error) {
 	var l ShoppingList
-	var delInt int
+	var privInt, delInt int
 	var updStr string
 	err := tx.QueryRowContext(ctx, `
-		SELECT id, name, sort_order, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
+		SELECT id, name, sort_order, is_private, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
 		FROM shopping_lists
 		WHERE id = ?
-	`, id).Scan(&l.ID, &l.Name, &l.SortOrder, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version)
+	`, id).Scan(&l.ID, &l.Name, &l.SortOrder, &privInt, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ShoppingList{}, false, nil
 	}
 	if err != nil {
 		return ShoppingList{}, false, fmt.Errorf("get list %s: %w", id, err)
 	}
+	l.IsPrivate = privInt != 0
 	l.Deleted = delInt != 0
 	t, err := ParseTime(updStr)
 	if err != nil {
@@ -1187,22 +1225,26 @@ func getListTx(ctx context.Context, tx *sql.Tx, id string) (ShoppingList, bool, 
 }
 
 func upsertListTx(ctx context.Context, tx *sql.Tx, l ShoppingList) error {
-	delInt := 0
+	privInt, delInt := 0, 0
+	if l.IsPrivate {
+		privInt = 1
+	}
 	if l.Deleted {
 		delInt = 1
 	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO shopping_lists (id, name, sort_order, deleted, updated_at, updated_by_user_id, updated_by_device_id, version)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO shopping_lists (id, name, sort_order, is_private, deleted, updated_at, updated_by_user_id, updated_by_device_id, version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			sort_order = excluded.sort_order,
+			is_private = excluded.is_private,
 			deleted = excluded.deleted,
 			updated_at = excluded.updated_at,
 			updated_by_user_id = excluded.updated_by_user_id,
 			updated_by_device_id = excluded.updated_by_device_id,
 			version = excluded.version
-	`, l.ID, l.Name, l.SortOrder, delInt, FormatTime(l.UpdatedAt), l.UpdatedByUserID, l.UpdatedByDeviceID, l.Version)
+	`, l.ID, l.Name, l.SortOrder, privInt, delInt, FormatTime(l.UpdatedAt), l.UpdatedByUserID, l.UpdatedByDeviceID, l.Version)
 	return err
 }
 

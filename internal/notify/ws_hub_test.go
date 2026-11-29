@@ -71,8 +71,12 @@ func wsURL(srv *httptest.Server) string {
 	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws"
 }
 
-func postChangesHTTP(t *testing.T, srvURL, token, listID, mutID, name string) {
+func postChangesHTTPWithPrivacy(t *testing.T, srvURL, token, listID, mutID, name string, isPrivate *bool) {
 	t.Helper()
+	payload := map[string]any{"name": name, "sort_order": 0}
+	if isPrivate != nil {
+		payload["is_private"] = *isPrivate
+	}
 	mutBody := map[string]any{
 		"mutations": []map[string]any{
 			{
@@ -80,7 +84,7 @@ func postChangesHTTP(t *testing.T, srvURL, token, listID, mutID, name string) {
 				"type":        "list_upsert",
 				"entity_id":   listID,
 				"updated_at":  store.FormatTime(time.Now().UTC()),
-				"payload":     map[string]any{"name": name, "sort_order": 0},
+				"payload":     payload,
 			},
 		},
 	}
@@ -96,6 +100,10 @@ func postChangesHTTP(t *testing.T, srvURL, token, listID, mutID, name string) {
 	if httpResp.StatusCode != http.StatusOK {
 		t.Fatalf("changes status %d", httpResp.StatusCode)
 	}
+}
+
+func postChangesHTTP(t *testing.T, srvURL, token, listID, mutID, name string) {
+	postChangesHTTPWithPrivacy(t, srvURL, token, listID, mutID, name, nil)
 }
 
 func TestWSHubBroadcastIDORAndAuthorExclusion(t *testing.T) {
@@ -258,9 +266,31 @@ func TestWSHubPingPongAndCleanClose(t *testing.T) {
 }
 
 func TestWSHubSharedHouseholdBroadcast(t *testing.T) {
-	st, hub, srv, _, _, tok1, tok2 := setupWSServer(t, true, 30*time.Second, 15*time.Second, 15*time.Millisecond)
+	st, hub, srv, u1, _, tok1, tok2 := setupWSServer(t, true, 30*time.Second, 15*time.Second, 15*time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+
+	// Link a second device for User 1 so we verify own-device WS broadcast on private lists.
+	_, linkInv, err := st.CreateInvite(ctx, store.CreateInviteInput{
+		InviteType: "link_device", TargetUserID: &u1.ID, Role: u1.Role, CreatedBy: u1.ID, TTL: time.Hour,
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1b, err := st.RedeemInvite(ctx, store.RedeemInviteInput{
+		InviteToken: linkInv, DeviceName: "D1-Tablet", Platform: "android",
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1b, _, err := websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + r1b.DeviceToken}},
+	})
+	if err != nil {
+		t.Fatalf("dial c1b: %v", err)
+	}
+	defer func() { _ = c1b.Close(websocket.StatusNormalClosure, "done") }()
 
 	c2, _, err := websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok2}},
@@ -270,20 +300,60 @@ func TestWSHubSharedHouseholdBroadcast(t *testing.T) {
 	}
 	defer func() { _ = c2.Close(websocket.StatusNormalClosure, "done") }()
 
-	// User 1 creates a brand-new list; in SharedHousehold=true mode User 2 immediately receives sync_available!
+	c2Msgs := make(chan notify.SyncAvailableMessage, 4)
+	go func() {
+		for {
+			_, b, err := c2.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m notify.SyncAvailableMessage
+			if json.Unmarshal(b, &m) == nil {
+				c2Msgs <- m
+			}
+		}
+	}()
+
+	// User 1 creates a PRIVATE list -> c1b (u1's second device) receives WS, c2 (u2) MUST NOT receive WS!
+	isPriv := true
+	privListID := "77777777-7777-4777-8777-777777777777"
+	postChangesHTTPWithPrivacy(t, srv.URL, tok1, privListID, "77777777-1111-4111-8111-111111111111", "Tylko moja", &isPriv)
+
+	_, privBytes, err := c1b.Read(ctx)
+	if err != nil {
+		t.Fatalf("c1b read private list broadcast: %v", err)
+	}
+	var privMsg notify.SyncAvailableMessage
+	if err := json.Unmarshal(privBytes, &privMsg); err != nil {
+		t.Fatal(err)
+	}
+	if privMsg.Type != "sync_available" || privMsg.Version != 2 {
+		t.Fatalf("unexpected private ws msg on owner's 2nd device: %+v", privMsg)
+	}
+
+	select {
+	case unexpected := <-c2Msgs:
+		t.Fatalf("u2 MUST NOT receive WS notification for u1's private list, got %+v", unexpected)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// User 1 creates a brand-new shared list; in SharedHousehold=true mode User 2 immediately receives sync_available!
 	newListID := "99999999-9999-4999-8999-999999999999"
 	postChangesHTTP(t, srv.URL, tok1, newListID, "88888888-8888-4888-8888-888888888888", "Wspólna z domownikami")
 
-	_, msgBytes, err := c2.Read(ctx)
-	if err != nil {
-		t.Fatalf("c2 read shared household broadcast: %v", err)
-	}
 	var msg notify.SyncAvailableMessage
-	if err := json.Unmarshal(msgBytes, &msg); err != nil {
-		t.Fatal(err)
+	select {
+	case msg = <-c2Msgs:
+	case <-time.After(time.Second):
+		t.Fatalf("c2 read shared household broadcast timed out")
 	}
-	if msg.Type != "sync_available" || msg.Version != 2 {
+	if msg.Type != "sync_available" || msg.Version != 3 {
 		t.Fatalf("unexpected shared ws msg: %+v", msg)
+	}
+
+	// Drain shared message from c1b before testing expiration.
+	if _, _, err := c1b.Read(ctx); err != nil {
+		t.Fatalf("c1b read shared list broadcast: %v", err)
 	}
 
 	// Verify system-originated expiration notifies WS (with origin_device_ids: []) without sending FCM.
@@ -294,18 +364,16 @@ func TestWSHubSharedHouseholdBroadcast(t *testing.T) {
 	defer fcm.Close()
 
 	syncSvc := sync.NewService(st, hub, fcm)
-	expRes, err := syncSvc.PruneExpiredLists(ctx, 0) // ttl=0 expires newListID immediately (empty)
-	if err != nil || len(expRes.ExpiredListIDs) != 1 {
-		t.Fatalf("expected 1 expired list, got %+v err=%v", expRes, err)
+	expRes, err := syncSvc.PruneExpiredLists(ctx, 0) // ttl=0 expires privListID + newListID immediately (empty)
+	if err != nil || len(expRes.ExpiredListIDs) != 2 {
+		t.Fatalf("expected 2 expired lists, got %+v err=%v", expRes, err)
 	}
 
-	_, expBytes, err := c2.Read(ctx)
-	if err != nil {
-		t.Fatalf("c2 read expired broadcast: %v", err)
-	}
 	var expMsg notify.SyncAvailableMessage
-	if err := json.Unmarshal(expBytes, &expMsg); err != nil {
-		t.Fatal(err)
+	select {
+	case expMsg = <-c2Msgs:
+	case <-time.After(time.Second):
+		t.Fatalf("c2 read expired broadcast timed out")
 	}
 	if expMsg.Type != "sync_available" || expMsg.Version != expRes.CurrentVersion || len(expMsg.OriginDeviceIDs) != 0 {
 		t.Fatalf("unexpected expired ws msg: %+v", expMsg)

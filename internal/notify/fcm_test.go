@@ -166,3 +166,98 @@ func TestFCMBatchingAuthorExclusionWSOnlineAndInvalidTokenCleanup(t *testing.T) 
 	}
 	_ = d2
 }
+
+func TestFCMPrivateListTargetsOnlyOwnerDevicesAndFiltersListIDs(t *testing.T) {
+	st, err := store.OpenWithConfig(":memory:", store.Config{SharedHousehold: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	redeem := func(invType, role, name, devName, fcmTok string, targetUser *string) (store.User, store.Device) {
+		var createdBy = store.SystemCreatorID
+		if targetUser != nil {
+			createdBy = *targetUser
+		}
+		_, tok, err := st.CreateInvite(ctx, store.CreateInviteInput{
+			InviteType: invType, TargetUserID: targetUser, Role: role, CreatedBy: createdBy, TTL: time.Hour,
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := st.RedeemInvite(ctx, store.RedeemInviteInput{
+			InviteToken: tok, DisplayName: name, DeviceName: devName, Platform: "android", FCMToken: &fcmTok,
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.User, res.Device
+	}
+
+	u1, d1a := redeem("new_user", "admin", "Ania", "Ania-Phone", "tok_d1a", nil)
+	_, d1b := redeem("link_device", "admin", "", "Ania-Tablet", "tok_d1b", &u1.ID)
+	_, _ = redeem("new_user", "member", "Tomek", "Tomek-Phone", "tok_d2", nil)
+
+	privListID := "aaaaaaaa-0000-4000-8000-000000000001"
+	pubListID := "bbbbbbbb-0000-4000-8000-000000000002"
+	privPayload, _ := json.Marshal(map[string]any{"name": "Prywatna Ani", "sort_order": 0, "is_private": true})
+	pubPayload, _ := json.Marshal(map[string]any{"name": "Wspólna", "sort_order": 1})
+
+	out, err := st.ApplyMutations(ctx, u1.ID, d1a.ID, now, []store.MutationInput{
+		{
+			MutationID: "11111111-1111-4111-8111-111111111111",
+			Type:       "list_upsert",
+			EntityID:   privListID,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    privPayload,
+		},
+		{
+			MutationID: "22222222-2222-4222-8222-222222222222",
+			Type:       "list_upsert",
+			EntityID:   pubListID,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    pubPayload,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sender := &fakeFCMSender{}
+	notifier := notify.NewFCMNotifier(notify.FCMNotifierConfig{
+		Store:  st,
+		Sender: sender,
+		Window: 30 * time.Millisecond,
+	})
+	defer notifier.Close()
+
+	// 1. Private list change alone: only Ania's second device (d1b) gets push; Tomek (d2) gets nothing.
+	notifier.NotifyChange(out.CurrentVersion, d1a.ID, []string{privListID})
+	time.Sleep(80 * time.Millisecond)
+
+	msgs := sender.Messages()
+	if len(msgs) != 1 || msgs[0].Token != "tok_d1b" || msgs[0].Data["list_ids"] != privListID {
+		t.Fatalf("expected only tok_d1b for private list push, got %+v", msgs)
+	}
+
+	// 2. Coalesced batch with both private + shared list: Tomek gets only pubListID in list_ids!
+	notifier.NotifyChange(out.CurrentVersion+1, d1a.ID, []string{privListID, pubListID})
+	time.Sleep(80 * time.Millisecond)
+
+	msgs = sender.Messages()
+	if len(msgs) != 3 { // 1 from step 1 + 2 (d1b and d2) from step 2
+		t.Fatalf("expected 3 total messages across both pushes, got %d (%+v)", len(msgs), msgs)
+	}
+	for _, m := range msgs[1:] {
+		if m.Token == "tok_d2" && m.Data["list_ids"] != pubListID {
+			t.Fatalf("private list UUID leaked to Tomek FCM list_ids: %+v", m.Data)
+		}
+		if m.Token == "tok_d1a" {
+			t.Fatalf("sole author d1a should not receive FCM")
+		}
+	}
+	_ = d1b
+}

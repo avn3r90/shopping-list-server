@@ -212,7 +212,7 @@ func (s *Store) RedeemInvite(ctx context.Context, in RedeemInviteInput, now time
 		if s.sharedHousehold {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
-				SELECT id, ?, 'member', ? FROM shopping_lists
+				SELECT id, ?, 'member', ? FROM shopping_lists WHERE is_private = 0
 			`, user.ID, nowStr); err != nil {
 				return nil, fmt.Errorf("share existing lists with new user: %w", err)
 			}

@@ -779,3 +779,224 @@ func TestIsolatedModeAddListMemberBumpsVersionForExistingUser(t *testing.T) {
 		t.Fatalf("expected u2 with since=3 to receive newly shared L1 and its item, got %+v", deltaU2)
 	}
 }
+
+func TestPrivateListsIsolationAndLinkDevice(t *testing.T) {
+	st := openTestStore(t) // SharedHousehold = true
+	ctx := context.Background()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+
+	u1, d1a, _ := createUserAndDevice(t, st, "Ania", "admin", "Ania-Phone")
+	u2, d2, _ := createUserAndDevice(t, st, "Tomek", "member", "Tomek-Phone")
+
+	// Link second device d1b for u1.
+	_, linkTok, err := st.CreateInvite(ctx, store.CreateInviteInput{
+		InviteType:   "link_device",
+		TargetUserID: &u1.ID,
+		Role:         u1.Role,
+		CreatedBy:    u1.ID,
+		TTL:          time.Hour,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1b, err := st.RedeemInvite(ctx, store.RedeemInviteInput{
+		InviteToken: linkTok,
+		DeviceName:  "Ania-Tablet",
+		Platform:    "android",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res1b
+
+	privListID := "aaaaaaaa-0000-4000-8000-000000000001"
+	pubListID := "bbbbbbbb-0000-4000-8000-000000000002"
+	privItemID := "cccccccc-0000-4000-8000-000000000003"
+
+	// u1 creates a private list + item, and a regular shared list (is_private omitted -> false).
+	out1, err := st.ApplyMutations(ctx, u1.ID, d1a.ID, now, []store.MutationInput{
+		{
+			MutationID: "10000000-0000-4000-8000-000000000001",
+			Type:       "list_upsert",
+			EntityID:   privListID,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"name": "Prezent dla Tomka", "sort_order": 1, "is_private": true}),
+		},
+		{
+			MutationID: "10000000-0000-4000-8000-000000000002",
+			Type:       "item_upsert",
+			EntityID:   privItemID,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"list_id": privListID, "name": "zegarek", "checked": true}),
+		},
+		{
+			MutationID: "10000000-0000-4000-8000-000000000003",
+			Type:       "list_upsert",
+			EntityID:   pubListID,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"name": "Biedronka", "sort_order": 2}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range out1.Results {
+		if r.Status != "applied" {
+			t.Fatalf("expected applied mutation, got %+v", r)
+		}
+	}
+
+	// u1 sync (shared across u1's own devices like Ania-Tablet) MUST include Zakupy, privList (IsPrivate=true), and pubList.
+	deltaU1, err := st.GetSyncDelta(ctx, u1.ID, 0, 100, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltaU1.Lists) != 3 || len(deltaU1.Items) != 1 {
+		t.Fatalf("expected u1 to see 3 lists (Zakupy + priv + pub) and 1 item, got lists=%d items=%d", len(deltaU1.Lists), len(deltaU1.Items))
+	}
+	var seenPriv bool
+	for _, l := range deltaU1.Lists {
+		if l.ID == privListID {
+			seenPriv = true
+			if !l.IsPrivate {
+				t.Fatalf("expected privList IsPrivate=true, got %+v", l)
+			}
+		}
+	}
+	if !seenPriv {
+		t.Fatalf("expected privList in u1 delta")
+	}
+
+	// u2 MUST NOT see privList or privItem even in SharedHousehold=true mode.
+	deltaU2, err := st.GetSyncDelta(ctx, u2.ID, 0, 100, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltaU2.Lists) != 2 || len(deltaU2.Items) != 0 {
+		t.Fatalf("expected u2 to see only Zakupy + pubList (2 lists, 0 items), got lists=%+v items=%+v", deltaU2.Lists, deltaU2.Items)
+	}
+	for _, l := range deltaU2.Lists {
+		if l.ID == privListID {
+			t.Fatalf("IDOR: u2 saw u1's private list")
+		}
+	}
+
+	// u2 cannot edit or delete u1's private list or add items to it.
+	outU2, err := st.ApplyMutations(ctx, u2.ID, d2.ID, now.Add(time.Second), []store.MutationInput{
+		{
+			MutationID: "20000000-0000-4000-8000-000000000001",
+			Type:       "list_upsert",
+			EntityID:   privListID,
+			UpdatedAt:  store.FormatTime(now.Add(time.Second)),
+			Payload:    mustRaw(t, map[string]any{"name": "Hack", "sort_order": 0}),
+		},
+		{
+			MutationID: "20000000-0000-4000-8000-000000000002",
+			Type:       "list_delete",
+			EntityID:   privListID,
+			UpdatedAt:  store.FormatTime(now.Add(time.Second)),
+			Payload:    mustRaw(t, map[string]any{}),
+		},
+		{
+			MutationID: "20000000-0000-4000-8000-000000000003",
+			Type:       "item_upsert",
+			EntityID:   "dddddddd-0000-4000-8000-000000000004",
+			UpdatedAt:  store.FormatTime(now.Add(time.Second)),
+			Payload:    mustRaw(t, map[string]any{"list_id": privListID, "name": "hack", "checked": false}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range outU2.Results {
+		if r.Status != "rejected" || r.Error == nil || r.Error.Code != "FORBIDDEN" {
+			t.Fatalf("expected FORBIDDEN for u2 accessing private list, got %+v", r)
+		}
+	}
+
+	// Renaming private list WITHOUT sending is_private preserves IsPrivate=true.
+	outRename, err := st.ApplyMutations(ctx, u1.ID, d1a.ID, now.Add(2*time.Second), []store.MutationInput{
+		{
+			MutationID: "30000000-0000-4000-8000-000000000001",
+			Type:       "list_upsert",
+			EntityID:   privListID,
+			UpdatedAt:  store.FormatTime(now.Add(2 * time.Second)),
+			Payload:    mustRaw(t, map[string]any{"name": "Prezent urodzinowy", "sort_order": 1}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outRename.Results[0].Status != "applied" {
+		t.Fatalf("expected rename without is_private to succeed, got %+v", outRename.Results[0])
+	}
+	renamedRec, ok := outRename.Results[0].Record.(store.ShoppingList)
+	if !ok || !renamedRec.IsPrivate {
+		t.Fatalf("expected IsPrivate=true to be preserved on omitted field, got %+v", outRename.Results[0].Record)
+	}
+
+	// Changing is_private after creation OR setting Zakupy is_private=true must be rejected.
+	outInvalid, err := st.ApplyMutations(ctx, u1.ID, d1a.ID, now.Add(3*time.Second), []store.MutationInput{
+		{
+			MutationID: "40000000-0000-4000-8000-000000000001",
+			Type:       "list_upsert",
+			EntityID:   privListID,
+			UpdatedAt:  store.FormatTime(now.Add(3 * time.Second)),
+			Payload:    mustRaw(t, map[string]any{"name": "Publiczna?", "sort_order": 1, "is_private": false}),
+		},
+		{
+			MutationID: "40000000-0000-4000-8000-000000000002",
+			Type:       "list_upsert",
+			EntityID:   store.DefaultShoppingListID,
+			UpdatedAt:  store.FormatTime(now.Add(3 * time.Second)),
+			Payload:    mustRaw(t, map[string]any{"name": "Zakupy", "sort_order": 0, "is_private": true}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outInvalid.Results[0].Status != "rejected" || outInvalid.Results[0].Error.Code != "VALIDATION_ERROR" {
+		t.Fatalf("expected VALIDATION_ERROR when changing is_private after creation, got %+v", outInvalid.Results[0])
+	}
+	if outInvalid.Results[1].Status != "rejected" || outInvalid.Results[1].Error.Code != "FORBIDDEN" {
+		t.Fatalf("expected FORBIDDEN when setting Zakupy is_private=true, got %+v", outInvalid.Results[1])
+	}
+
+	// Sharing a private list via AddListMember must also fail with ErrForbidden.
+	if _, _, err := st.AddListMember(ctx, privListID, u1.ID, u2.ID, false, now); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden adding member to private list, got %v", err)
+	}
+
+	// Late joiner (new_user) must NOT receive existing private lists.
+	u3, _, _ := createUserAndDevice(t, st, "Kasia", "member", "Kasia-Phone")
+	deltaU3, err := st.GetSyncDelta(ctx, u3.ID, 0, 100, now.Add(4*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltaU3.Lists) != 2 {
+		t.Fatalf("expected late joiner u3 to see only Zakupy + pubList (2 lists), got %+v", deltaU3.Lists)
+	}
+
+	// Private non-default lists still expire after 3h if no unchecked items remain,
+	// and u3 joining after expiration still never sees the private list tombstone.
+	expRes, err := st.PruneExpiredLists(ctx, 3*time.Hour, now.Add(4*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expRes.ExpiredListIDs) != 2 { // privList (checked item) + pubList (empty)
+		t.Fatalf("expected privList and pubList to expire after 4h, got %+v", expRes.ExpiredListIDs)
+	}
+	deltaU1AfterExp, err := st.GetSyncDelta(ctx, u1.ID, deltaU1.CurrentVersion, 100, now.Add(4*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var privExpired bool
+	for _, l := range deltaU1AfterExp.Lists {
+		if l.ID == privListID && l.Deleted && l.IsPrivate {
+			privExpired = true
+		}
+	}
+	if !privExpired {
+		t.Fatalf("expected expired privList tombstone with IsPrivate=true in u1 delta, got %+v", deltaU1AfterExp.Lists)
+	}
+}
