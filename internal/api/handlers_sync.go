@@ -110,7 +110,7 @@ func (h *SyncHandler) AddListMember(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "user_id must be a valid UUID.", nil)
 		return
 	}
-	err := h.store.AddListMember(r.Context(), listID, auth.User.ID, req.UserID, false, time.Now())
+	err := h.syncSvc.AddListMember(r.Context(), listID, auth.User.ID, auth.Device.ID, req.UserID)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):

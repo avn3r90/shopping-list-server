@@ -46,7 +46,7 @@ func (p fakePresence) IsDeviceConnected(deviceID string) bool {
 }
 
 func TestFCMBatchingAuthorExclusionWSOnlineAndInvalidTokenCleanup(t *testing.T) {
-	st, err := store.Open(":memory:")
+	st, err := store.OpenWithConfig(":memory:", store.Config{SharedHousehold: false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,10 +100,10 @@ func TestFCMBatchingAuthorExclusionWSOnlineAndInvalidTokenCleanup(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.AddListMember(ctx, listID, u1.ID, u2.ID, false, now); err != nil {
+	if _, _, err := st.AddListMember(ctx, listID, u1.ID, u2.ID, false, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.AddListMember(ctx, listID, u1.ID, u3.ID, false, now); err != nil {
+	if _, _, err := st.AddListMember(ctx, listID, u1.ID, u3.ID, false, now); err != nil {
 		t.Fatal(err)
 	}
 

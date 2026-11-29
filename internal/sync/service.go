@@ -71,3 +71,17 @@ func (s *Service) AddItemsFromRecipe(
 	}
 	return out, nil
 }
+
+// AddListMember grants targetUserID access to listID, bumps versions for late sync, and notifies observers.
+func (s *Service) AddListMember(ctx context.Context, listID, actorUserID, actorDeviceID, targetUserID string) error {
+	newVer, added, err := s.store.AddListMember(ctx, listID, actorUserID, targetUserID, false, s.now())
+	if err != nil {
+		return err
+	}
+	if added && newVer > 0 {
+		for _, obs := range s.observers {
+			obs.NotifyChange(newVer, actorDeviceID, []string{listID})
+		}
+	}
+	return nil
+}

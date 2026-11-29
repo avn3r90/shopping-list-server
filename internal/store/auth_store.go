@@ -209,6 +209,14 @@ func (s *Store) RedeemInvite(ctx context.Context, in RedeemInviteInput, now time
 		`, user.ID, user.DisplayName, user.Role, nowStr); err != nil {
 			return nil, fmt.Errorf("insert user: %w", err)
 		}
+		if s.sharedHousehold {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
+				SELECT id, ?, 'member', ? FROM shopping_lists
+			`, user.ID, nowStr); err != nil {
+				return nil, fmt.Errorf("share existing lists with new user: %w", err)
+			}
+		}
 	case "link_device":
 		if !targetUserID.Valid || targetUserID.String == "" {
 			return nil, ErrInvalidInviteToken
@@ -453,23 +461,35 @@ func (s *Store) TouchDeviceLastSeen(ctx context.Context, deviceID string, now ti
 	return err
 }
 
-// ListMembersForUser returns the requesting user plus users who share at least one shopping list with them.
+// ListMembersForUser returns all active household members in shared mode,
+// or only self + users sharing at least one list in isolated mode.
 func (s *Store) ListMembersForUser(ctx context.Context, userID string, includeRole bool) ([]MemberSummary, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT DISTINCT u.id, u.display_name, u.role
-		FROM users u
-		WHERE u.disabled = 0
-		  AND (
-		    u.id = ?
-		    OR EXISTS (
-		      SELECT 1
-		      FROM list_members lm1
-		      JOIN list_members lm2 ON lm1.list_id = lm2.list_id
-		      WHERE lm1.user_id = ? AND lm2.user_id = u.id
-		    )
-		  )
-		ORDER BY u.created_at ASC
-	`, userID, userID)
+	var rows *sql.Rows
+	var err error
+	if s.sharedHousehold {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, display_name, role
+			FROM users
+			WHERE disabled = 0
+			ORDER BY created_at ASC
+		`)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT DISTINCT u.id, u.display_name, u.role
+			FROM users u
+			WHERE u.disabled = 0
+			  AND (
+			    u.id = ?
+			    OR EXISTS (
+			      SELECT 1
+			      FROM list_members lm1
+			      JOIN list_members lm2 ON lm1.list_id = lm2.list_id
+			      WHERE lm1.user_id = ? AND lm2.user_id = u.id
+			    )
+			  )
+			ORDER BY u.created_at ASC
+		`, userID, userID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list members: %w", err)
 	}

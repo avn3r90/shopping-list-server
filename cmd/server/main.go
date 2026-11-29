@@ -68,7 +68,11 @@ func openStore(dbPath string) (*store.Store, error) {
 			}
 		}
 	}
-	return store.Open(dbPath)
+	shared := true
+	if raw := strings.TrimSpace(strings.ToLower(os.Getenv("HOUSEHOLD_SHARED"))); raw == "false" || raw == "0" || raw == "no" {
+		shared = false
+	}
+	return store.OpenWithConfig(dbPath, store.Config{SharedHousehold: shared})
 }
 
 func splitCSV(raw string) []string {
@@ -563,7 +567,7 @@ func runListCLI(args []string) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	if err := st.AddListMember(context.Background(), listID, "", userID, true, time.Now()); err != nil {
+	if _, _, err := st.AddListMember(context.Background(), listID, "", userID, true, time.Now()); err != nil {
 		return err
 	}
 	fmt.Printf("User %s added to list %s.\n", userID, listID)

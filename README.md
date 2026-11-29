@@ -183,6 +183,7 @@ go run ./cmd/server serve --addr :8080 --db ./data/shoplist.db
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` | Adres nasłuchiwania HTTP/WS |
 | `DB_PATH` | `./data/shoplist.db` | Ścieżka do pliku bazy SQLite (prawa `0600`) |
+| `HOUSEHOLD_SHARED` | `true` | Automatyczne współdzielenie wszystkich list pomiędzy aktywnymi użytkownikami instancji (`false` = izolacja per lista) |
 | `TRUSTED_PROXIES` | *(puste)* | Lista CIDR/IP zaufanych proxy dla `X-Forwarded-For` |
 | `RECIPE_ALLOWED_DOMAINS` | `jadlonomia.com,...` | Dozwolone domeny importu przepisów (tylko HTTPS) |
 | `WS_ALLOWED_ORIGINS` | *(puste)* | Dozwolone nagłówki `Origin` dla `/api/v1/ws` |

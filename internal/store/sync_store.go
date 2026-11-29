@@ -216,22 +216,32 @@ func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, li
 		nextSince = maxReturnedVersion
 	}
 
-	// Query only members who share at least one list with userID (plus self).
-	memberRows, err := tx.QueryContext(ctx, `
-		SELECT DISTINCT u.id, u.display_name
-		FROM users u
-		WHERE u.disabled = 0
-		  AND (
-		    u.id = ?
-		    OR EXISTS (
-		      SELECT 1
-		      FROM list_members lm1
-		      JOIN list_members lm2 ON lm1.list_id = lm2.list_id
-		      WHERE lm1.user_id = ? AND lm2.user_id = u.id
-		    )
-		  )
-		ORDER BY u.created_at ASC
-	`, userID, userID)
+	// Query members: all active household users in shared mode, or users sharing a list in isolated mode.
+	var memberRows *sql.Rows
+	if s.sharedHousehold {
+		memberRows, err = tx.QueryContext(ctx, `
+			SELECT id, display_name
+			FROM users
+			WHERE disabled = 0
+			ORDER BY created_at ASC
+		`)
+	} else {
+		memberRows, err = tx.QueryContext(ctx, `
+			SELECT DISTINCT u.id, u.display_name
+			FROM users u
+			WHERE u.disabled = 0
+			  AND (
+			    u.id = ?
+			    OR EXISTS (
+			      SELECT 1
+			      FROM list_members lm1
+			      JOIN list_members lm2 ON lm1.list_id = lm2.list_id
+			      WHERE lm1.user_id = ? AND lm2.user_id = u.id
+			    )
+			  )
+			ORDER BY u.created_at ASC
+		`, userID, userID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("query members: %w", err)
 	}
@@ -471,48 +481,102 @@ func (s *Store) AddItemsFromRecipe(
 }
 
 // AddListMember grants userID membership on listID if actorUserID is already a member (or bypassOwnership for CLI).
-func (s *Store) AddListMember(ctx context.Context, listID, actorUserID, targetUserID string, bypassOwnership bool, now time.Time) error {
+// When a new member is added, it bumps the version of the list and its items (without altering LWW timestamps)
+// so an existing user with since > 0 receives the list and items on their next /sync.
+func (s *Store) AddListMember(ctx context.Context, listID, actorUserID, targetUserID string, bypassOwnership bool, now time.Time) (int64, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, found, err := getListTx(ctx, tx, listID); err != nil {
-		return err
+		return 0, false, err
 	} else if !found {
-		return ErrNotFound
+		return 0, false, ErrNotFound
 	}
 
 	if !bypassOwnership {
 		ok, err := isListMemberTx(ctx, tx, listID, actorUserID)
 		if err != nil {
-			return err
+			return 0, false, err
 		}
 		if !ok {
-			return ErrForbidden
+			return 0, false, ErrForbidden
 		}
 	}
 
 	var disabledInt int
 	err = tx.QueryRowContext(ctx, `SELECT disabled FROM users WHERE id = ?`, targetUserID).Scan(&disabledInt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
+		return 0, false, ErrNotFound
 	}
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	if disabledInt != 0 {
-		return ErrUserDisabled
+		return 0, false, ErrUserDisabled
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
 		VALUES (?, ?, 'member', ?)
-	`, listID, targetUserID, FormatTime(now)); err != nil {
-		return err
+	`, listID, targetUserID, FormatTime(now))
+	if err != nil {
+		return 0, false, err
 	}
-	return tx.Commit()
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, false, err
+		}
+		return 0, false, nil
+	}
+
+	var currentVersion int64
+	if err := tx.QueryRowContext(ctx, `SELECT current_version FROM sync_state WHERE id = 1`).Scan(&currentVersion); err != nil {
+		return 0, false, fmt.Errorf("read sync_state: %w", err)
+	}
+
+	currentVersion++
+	if _, err := tx.ExecContext(ctx, `UPDATE shopping_lists SET version = ? WHERE id = ?`, currentVersion, listID); err != nil {
+		return 0, false, fmt.Errorf("bump list version: %w", err)
+	}
+
+	itemRows, err := tx.QueryContext(ctx, `SELECT id FROM shopping_items WHERE list_id = ? ORDER BY version ASC`, listID)
+	if err != nil {
+		return 0, false, fmt.Errorf("query list items for version bump: %w", err)
+	}
+	var itemIDs []string
+	for itemRows.Next() {
+		var iid string
+		if err := itemRows.Scan(&iid); err != nil {
+			_ = itemRows.Close()
+			return 0, false, err
+		}
+		itemIDs = append(itemIDs, iid)
+	}
+	if err := itemRows.Err(); err != nil {
+		_ = itemRows.Close()
+		return 0, false, err
+	}
+	_ = itemRows.Close()
+
+	for _, iid := range itemIDs {
+		currentVersion++
+		if _, err := tx.ExecContext(ctx, `UPDATE shopping_items SET version = ? WHERE id = ?`, currentVersion, iid); err != nil {
+			return 0, false, fmt.Errorf("bump item version: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET current_version = ? WHERE id = 1`, currentVersion); err != nil {
+		return 0, false, fmt.Errorf("update sync_state: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return currentVersion, true, nil
 }
 
 // RemoveListMember revokes targetUserID's membership from listID.
@@ -665,10 +729,7 @@ func (s *Store) processSingleMutation(
 			return MutationResult{}, "", false, err
 		}
 		if !found {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
-				VALUES (?, ?, 'owner', ?)
-			`, rec.ID, userID, FormatTime(nowUTC)); err != nil {
+			if err := s.grantInitialListMembersTx(ctx, tx, rec.ID, userID, nowUTC); err != nil {
 				return MutationResult{}, "", false, err
 			}
 		}
@@ -725,10 +786,7 @@ func (s *Store) processSingleMutation(
 			return MutationResult{}, "", false, err
 		}
 		if !found {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
-				VALUES (?, ?, 'owner', ?)
-			`, rec.ID, userID, FormatTime(nowUTC)); err != nil {
+			if err := s.grantInitialListMembersTx(ctx, tx, rec.ID, userID, nowUTC); err != nil {
 				return MutationResult{}, "", false, err
 			}
 		}
@@ -932,6 +990,25 @@ func unmarshalStrictJSON(raw []byte, dst any) error {
 	}
 	if dec.More() {
 		return errors.New("unexpected trailing tokens")
+	}
+	return nil
+}
+
+func (s *Store) grantInitialListMembersTx(ctx context.Context, tx *sql.Tx, listID, ownerUserID string, now time.Time) error {
+	nowStr := FormatTime(now)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
+		VALUES (?, ?, 'owner', ?)
+	`, listID, ownerUserID, nowStr); err != nil {
+		return err
+	}
+	if s.sharedHousehold {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO list_members (list_id, user_id, role, added_at)
+			SELECT ?, id, 'member', ? FROM users WHERE disabled = 0 AND id != ?
+		`, listID, nowStr, ownerUserID); err != nil {
+			return err
+		}
 	}
 	return nil
 }

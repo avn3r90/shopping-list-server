@@ -18,13 +18,26 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// Store wraps SQLite persistence with embedded schema migrations.
-type Store struct {
-	db *sql.DB
+// Config configures Store behavior.
+type Config struct {
+	// SharedHousehold makes all active users share lists automatically (default true).
+	// Set to false for strict per-list multi-tenant isolation.
+	SharedHousehold bool
 }
 
-// Open opens a SQLite database (e.g. ":memory:" or a file path) and configures pragmas.
+// Store wraps SQLite persistence with embedded schema migrations.
+type Store struct {
+	db              *sql.DB
+	sharedHousehold bool
+}
+
+// Open opens a SQLite database with SharedHousehold enabled by default.
 func Open(path string) (*Store, error) {
+	return OpenWithConfig(path, Config{SharedHousehold: true})
+}
+
+// OpenWithConfig opens a SQLite database with explicit Store configuration.
+func OpenWithConfig(path string, cfg Config) (*Store, error) {
 	dsn := path
 	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
 		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", path)
@@ -45,7 +58,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("db.Ping: %w", err)
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, sharedHousehold: cfg.SharedHousehold}
 	if err := s.Migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)

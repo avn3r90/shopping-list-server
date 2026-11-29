@@ -26,8 +26,12 @@ func (f fakeRecipeFetcher) Fetch(_ context.Context, _ string) (*recipes.RecipeIm
 }
 
 func setupTestServerWithDeps(t *testing.T, depsModifier func(*api.RouterDeps)) (*store.Store, http.Handler, string) {
+	return setupTestServerWithConfig(t, true, depsModifier)
+}
+
+func setupTestServerWithConfig(t *testing.T, sharedHousehold bool, depsModifier func(*api.RouterDeps)) (*store.Store, http.Handler, string) {
 	t.Helper()
-	st, err := store.Open(":memory:")
+	st, err := store.OpenWithConfig(":memory:", store.Config{SharedHousehold: sharedHousehold})
 	if err != nil {
 		t.Fatalf("open memory store: %v", err)
 	}
@@ -284,7 +288,7 @@ func TestRESTAuthAndSyncEndToEnd(t *testing.T) {
 }
 
 func TestSecurityIDORAcrossAllEndpoints(t *testing.T) {
-	st, router, invA := setupTestServerWithDeps(t, nil)
+	st, router, invA := setupTestServerWithConfig(t, false, nil)
 	userA := redeemUser(t, router, invA, "UserA", "PhoneA")
 
 	_, invB, _ := st.CreateInvite(context.Background(), store.CreateInviteInput{
@@ -506,5 +510,71 @@ func TestSecurityStrictJSONLimitsRateLimitAndTrustedProxy(t *testing.T) {
 	})
 	if r3.Code != http.StatusTooManyRequests {
 		t.Fatalf("recipe import #3 expected 429, got %d", r3.Code)
+	}
+}
+
+func TestSharedHouseholdEndToEnd(t *testing.T) {
+	st, router, invA := setupTestServerWithDeps(t, nil) // default SharedHousehold = true
+	userA := redeemUser(t, router, invA, "Ania", "PhoneA")
+
+	_, invB, _ := st.CreateInvite(context.Background(), store.CreateInviteInput{
+		InviteType: "new_user", Role: "member", CreatedBy: store.SystemCreatorID, TTL: time.Hour,
+	}, time.Now())
+	userB := redeemUser(t, router, invB, "Tomek", "PhoneB")
+
+	// User A creates a list & item without calling /members
+	nowStr := store.FormatTime(time.Now().UTC())
+	listID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	itemID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	rec := doJSON(t, router, http.MethodPost, "/api/v1/changes", userA.DeviceToken, map[string]any{
+		"mutations": []map[string]any{
+			{
+				"mutation_id": "11111111-1111-4111-8111-111111111111",
+				"type":        "list_upsert",
+				"entity_id":   listID,
+				"updated_at":  nowStr,
+				"payload":     map[string]any{"name": "Domowa", "sort_order": 0},
+			},
+			{
+				"mutation_id": "22222222-2222-4222-8222-222222222222",
+				"type":        "item_upsert",
+				"entity_id":   itemID,
+				"updated_at":  nowStr,
+				"payload":     map[string]any{"list_id": listID, "name": "kawa", "checked": false},
+			},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("changes A expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// User B immediately sees User A in /me and sees User A's list + item in /sync
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/me", userB.DeviceToken, nil)
+	var meB struct {
+		Members []store.MemberSummary `json:"members"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &meB)
+	if len(meB.Members) != 2 {
+		t.Fatalf("expected 2 household members in /me, got %+v", meB.Members)
+	}
+
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", userB.DeviceToken, nil)
+	var deltaB store.SyncDelta
+	_ = json.Unmarshal(rec.Body.Bytes(), &deltaB)
+	if len(deltaB.Lists) != 1 || len(deltaB.Items) != 1 || len(deltaB.Members) != 2 {
+		t.Fatalf("expected userB to receive shared list/item/members in /sync, got %+v", deltaB)
+	}
+
+	// User C joins later -> automatically gets existing lists/items via since=0
+	_, invC, _ := st.CreateInvite(context.Background(), store.CreateInviteInput{
+		InviteType: "new_user", Role: "member", CreatedBy: store.SystemCreatorID, TTL: time.Hour,
+	}, time.Now())
+	userC := redeemUser(t, router, invC, "Kasia", "PhoneC")
+
+	rec = doJSON(t, router, http.MethodGet, "/api/v1/sync?since=0", userC.DeviceToken, nil)
+	var deltaC store.SyncDelta
+	_ = json.Unmarshal(rec.Body.Bytes(), &deltaC)
+	if len(deltaC.Lists) != 1 || len(deltaC.Items) != 1 || len(deltaC.Members) != 3 {
+		t.Fatalf("expected late userC to receive shared list/item and 3 members, got %+v", deltaC)
 	}
 }

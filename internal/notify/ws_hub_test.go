@@ -17,9 +17,9 @@ import (
 	"shoplist-server/internal/sync"
 )
 
-func setupWSServer(t *testing.T, pingInterval, pongTimeout, debounce time.Duration) (*store.Store, *notify.WSHub, *httptest.Server, store.User, store.User, string, string) {
+func setupWSServer(t *testing.T, sharedHousehold bool, pingInterval, pongTimeout, debounce time.Duration) (*store.Store, *notify.WSHub, *httptest.Server, store.User, store.User, string, string) {
 	t.Helper()
-	st, err := store.Open(":memory:")
+	st, err := store.OpenWithConfig(":memory:", store.Config{SharedHousehold: sharedHousehold})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func postChangesHTTP(t *testing.T, srvURL, token, listID, mutID, name string) {
 }
 
 func TestWSHubBroadcastIDORAndAuthorExclusion(t *testing.T) {
-	st, hub, srv, u1, u2, tok1, tok2 := setupWSServer(t, 30*time.Second, 15*time.Second, 20*time.Millisecond)
+	st, hub, srv, u1, u2, tok1, tok2 := setupWSServer(t, false, 30*time.Second, 15*time.Second, 20*time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -197,7 +197,7 @@ func TestWSHubBroadcastIDORAndAuthorExclusion(t *testing.T) {
 	sharedListID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	postChangesHTTP(t, srv.URL, tok1, sharedListID, "22222222-2222-4222-8222-222222222222", "Wspólna")
 	time.Sleep(60 * time.Millisecond)
-	if err := st.AddListMember(ctx, sharedListID, u1.ID, u2.ID, false, time.Now()); err != nil {
+	if _, _, err := st.AddListMember(ctx, sharedListID, u1.ID, u2.ID, false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	postChangesHTTP(t, srv.URL, tok1, sharedListID, "33333333-3333-4333-8333-333333333333", "Wspólna 2")
@@ -208,7 +208,7 @@ func TestWSHubBroadcastIDORAndAuthorExclusion(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatalf("timed out waiting for c2 sync_available")
 	}
-	if msg.Type != "sync_available" || msg.Version != 3 || len(msg.OriginDeviceIDs) != 1 {
+	if msg.Type != "sync_available" || msg.Version != 4 || len(msg.OriginDeviceIDs) != 1 {
 		t.Fatalf("unexpected ws msg: %+v", msg)
 	}
 
@@ -221,7 +221,7 @@ func TestWSHubBroadcastIDORAndAuthorExclusion(t *testing.T) {
 }
 
 func TestWSHubPingPongAndCleanClose(t *testing.T) {
-	_, hub, srv, _, _, tok1, _ := setupWSServer(t, 40*time.Millisecond, 100*time.Millisecond, 0)
+	_, hub, srv, _, _, tok1, _ := setupWSServer(t, true, 40*time.Millisecond, 100*time.Millisecond, 0)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -254,5 +254,35 @@ func TestWSHubPingPongAndCleanClose(t *testing.T) {
 	}
 	if hub.ConnectedCount() != 0 {
 		t.Fatalf("expected 0 connected clients after close, got %d", hub.ConnectedCount())
+	}
+}
+
+func TestWSHubSharedHouseholdBroadcast(t *testing.T) {
+	_, _, srv, _, _, tok1, tok2 := setupWSServer(t, true, 30*time.Second, 15*time.Second, 15*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	c2, _, err := websocket.Dial(ctx, wsURL(srv), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok2}},
+	})
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer func() { _ = c2.Close(websocket.StatusNormalClosure, "done") }()
+
+	// User 1 creates a brand-new list; in SharedHousehold=true mode User 2 immediately receives sync_available!
+	newListID := "99999999-9999-4999-8999-999999999999"
+	postChangesHTTP(t, srv.URL, tok1, newListID, "88888888-8888-4888-8888-888888888888", "Wspólna z domownikami")
+
+	_, msgBytes, err := c2.Read(ctx)
+	if err != nil {
+		t.Fatalf("c2 read shared household broadcast: %v", err)
+	}
+	var msg notify.SyncAvailableMessage
+	if err := json.Unmarshal(msgBytes, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Type != "sync_available" || msg.Version != 1 {
+		t.Fatalf("unexpected shared ws msg: %+v", msg)
 	}
 }

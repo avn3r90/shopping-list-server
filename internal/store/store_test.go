@@ -202,7 +202,7 @@ func TestSyncConflictsIdempotencyAndSoftDelete(t *testing.T) {
 	}
 
 	// Share listID with u2 so u2 can collaborate on this list.
-	if err := st.AddListMember(ctx, listID, u1.ID, u2.ID, false, t0); err != nil {
+	if _, _, err := st.AddListMember(ctx, listID, u1.ID, u2.ID, false, t0); err != nil {
 		t.Fatalf("add list member u2: %v", err)
 	}
 
@@ -381,7 +381,11 @@ func TestSyncListDeletedRejectsItem(t *testing.T) {
 }
 
 func TestDeleteUserDeviceAndInactivityPrune(t *testing.T) {
-	st := openTestStore(t)
+	st, err := store.OpenWithConfig(":memory:", store.Config{SharedHousehold: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
 
 	// Create u1 (active), u2 (mixed: old device + fresh device), u3 (inactive 61 days)
@@ -447,7 +451,7 @@ func TestDeleteUserDeviceAndInactivityPrune(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.AddListMember(ctx, sharedList, u3.ID, u1.ID, false, now); err != nil {
+	if _, _, err := st.AddListMember(ctx, sharedList, u3.ID, u1.ID, false, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -500,5 +504,132 @@ func TestDeleteUserDeviceAndInactivityPrune(t *testing.T) {
 	}
 	if _, err := st.GetUser(ctx, u2.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("u2 should be deleted")
+	}
+}
+
+func TestSharedHouseholdCollaborationAndLateJoin(t *testing.T) {
+	st := openTestStore(t) // default SharedHousehold = true
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	u1, d1, _ := createUserAndDevice(t, st, "Tomek", "admin", "Phone1")
+	u2, d2, _ := createUserAndDevice(t, st, "Ania", "member", "Phone2")
+
+	// 1. u1 creates a list & item -> u2 must automatically see both in /sync and can edit them!
+	listID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	itemID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	if _, err := st.ApplyMutations(ctx, u1.ID, d1.ID, now, []store.MutationInput{
+		{
+			MutationID: "11111111-1111-4111-8111-111111111111",
+			Type:       "list_upsert",
+			EntityID:   listID,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"name": "Domowe", "sort_order": 0}),
+		},
+		{
+			MutationID: "22222222-2222-4222-8222-222222222222",
+			Type:       "item_upsert",
+			EntityID:   itemID,
+			UpdatedAt:  store.FormatTime(now.Add(time.Second)),
+			Payload:    mustRaw(t, map[string]any{"list_id": listID, "name": "masło", "checked": false}),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deltaU2, err := st.GetSyncDelta(ctx, u2.ID, 0, 100, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltaU2.Lists) != 1 || len(deltaU2.Items) != 1 || len(deltaU2.Members) != 2 {
+		t.Fatalf("expected u2 to see shared list, item, and 2 members, got %+v", deltaU2)
+	}
+
+	// u2 checks off the item created by u1
+	outU2, err := st.ApplyMutations(ctx, u2.ID, d2.ID, now.Add(2*time.Second), []store.MutationInput{
+		{
+			MutationID: "33333333-3333-4333-8333-333333333333",
+			Type:       "item_upsert",
+			EntityID:   itemID,
+			UpdatedAt:  store.FormatTime(now.Add(2 * time.Second)),
+			Payload:    mustRaw(t, map[string]any{"list_id": listID, "name": "masło", "checked": true}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outU2.Results[0].Status != "applied" {
+		t.Fatalf("expected u2 edit on u1's list to succeed, got %+v", outU2.Results[0])
+	}
+
+	// 3. u3 joins later via new_user invite -> automatically gets access to existing lists/items via since=0
+	u3, _, _ := createUserAndDevice(t, st, "Kasia", "member", "Phone3")
+	deltaU3, err := st.GetSyncDelta(ctx, u3.ID, 0, 100, now.Add(3*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltaU3.Lists) != 1 || len(deltaU3.Items) != 1 || len(deltaU3.Members) != 3 {
+		t.Fatalf("expected late joiner u3 to see existing list, item, and 3 members, got %+v", deltaU3)
+	}
+}
+
+func TestIsolatedModeAddListMemberBumpsVersionForExistingUser(t *testing.T) {
+	st, err := store.OpenWithConfig(":memory:", store.Config{SharedHousehold: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	u1, d1, _ := createUserAndDevice(t, st, "Tomek", "admin", "Phone1")
+	u2, d2, _ := createUserAndDevice(t, st, "Ania", "member", "Phone2")
+
+	// u1 creates list L1 (v1) + item I1 (v2)
+	listL1 := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	if _, err := st.ApplyMutations(ctx, u1.ID, d1.ID, now, []store.MutationInput{
+		{
+			MutationID: "11111111-1111-4111-8111-111111111111",
+			Type:       "list_upsert",
+			EntityID:   listL1,
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"name": "L1", "sort_order": 0}),
+		},
+		{
+			MutationID: "22222222-2222-4222-8222-222222222222",
+			Type:       "item_upsert",
+			EntityID:   "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			UpdatedAt:  store.FormatTime(now),
+			Payload:    mustRaw(t, map[string]any{"list_id": listL1, "name": "ser", "checked": false}),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// u2 creates list L2 (v3), so u2's sync cursor advances to since=3 (L1 was at v1, v2 < 3)
+	if _, err := st.ApplyMutations(ctx, u2.ID, d2.ID, now.Add(time.Second), []store.MutationInput{
+		{
+			MutationID: "33333333-3333-4333-8333-333333333333",
+			Type:       "list_upsert",
+			EntityID:   "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+			UpdatedAt:  store.FormatTime(now.Add(time.Second)),
+			Payload:    mustRaw(t, map[string]any{"name": "L2", "sort_order": 0}),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now u1 shares L1 with u2 (whose since is 3) -> versions of L1 & I1 must bump > 3!
+	newVer, added, err := st.AddListMember(ctx, listL1, u1.ID, u2.ID, false, now.Add(2*time.Second))
+	if err != nil || !added || newVer <= 3 {
+		t.Fatalf("expected bumped version > 3, got newVer=%d added=%v err=%v", newVer, added, err)
+	}
+
+	deltaU2, err := st.GetSyncDelta(ctx, u2.ID, 3, 100, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltaU2.Lists) != 1 || deltaU2.Lists[0].ID != listL1 || len(deltaU2.Items) != 1 {
+		t.Fatalf("expected u2 with since=3 to receive newly shared L1 and its item, got %+v", deltaU2)
 	}
 }
