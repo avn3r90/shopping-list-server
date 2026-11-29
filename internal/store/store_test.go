@@ -618,21 +618,21 @@ func TestDefaultListZakupyAndDeleteProtection(t *testing.T) {
 	}
 }
 
-func TestPruneExpiredLists3Hours(t *testing.T) {
+func TestPruneExpiredLists1Hour(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
 	u1, d1, _ := createUserAndDevice(t, st, "Tomek", "admin", "Phone1")
 
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
-	oldTime := now.Add(-4 * time.Hour)
-	recentTime := now.Add(-1 * time.Hour)
+	oldTime := now.Add(-2 * time.Hour)
+	recentTime := now.Add(-30 * time.Minute)
 
 	listEmptyOld := "10000000-0000-4000-8000-000000000001"
 	listCheckedOld := "20000000-0000-4000-8000-000000000002"
 	listUncheckedOld := "30000000-0000-4000-8000-000000000003"
 	listDeletedItemRecent := "40000000-0000-4000-8000-000000000004"
 
-	// Create 4 lists at oldTime (4h ago) plus items
+	// Create 4 lists at oldTime (2h ago) plus items
 	_, err := st.ApplyMutations(ctx, u1.ID, d1.ID, now, []store.MutationInput{
 		{
 			MutationID: "00000001-0000-4000-8000-000000000001",
@@ -680,7 +680,7 @@ func TestPruneExpiredLists3Hours(t *testing.T) {
 			MutationID: "00000007-0000-4000-8000-000000000007",
 			Type:       "item_delete",
 			EntityID:   "aaaaaaaa-0000-4000-8000-000000000003",
-			UpdatedAt:  store.FormatTime(recentTime), // deleted 1h ago resets 3h clock!
+			UpdatedAt:  store.FormatTime(recentTime), // deleted 30m ago resets 1h clock!
 			Payload:    mustRaw(t, map[string]any{"list_id": listDeletedItemRecent}),
 		},
 	})
@@ -688,7 +688,7 @@ func TestPruneExpiredLists3Hours(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := st.PruneExpiredLists(ctx, 3*time.Hour, now)
+	res, err := st.PruneExpiredLists(ctx, 1*time.Hour, now)
 	if err != nil {
 		t.Fatalf("PruneExpiredLists error: %v", err)
 	}

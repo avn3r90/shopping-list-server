@@ -21,7 +21,7 @@ import (
 	"shoplist-server/internal/sync"
 )
 
-var Version = "0.0.3"
+var Version = "0.0.4"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -555,13 +555,13 @@ func defaultExpiredListTTL() time.Duration {
 			return d
 		}
 	}
-	return 3 * time.Hour
+	return 1 * time.Hour
 }
 
 func runPruneListsCLI(args []string) error {
 	fs := flag.NewFlagSet("prune-lists", flag.ContinueOnError)
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
-	ttl := fs.Duration("ttl", defaultExpiredListTTL(), "List expiration TTL (default 3h)")
+	ttl := fs.Duration("ttl", defaultExpiredListTTL(), "List expiration TTL (default 1h)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
