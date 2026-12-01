@@ -8,16 +8,7 @@ RUN apk add --no-cache ca-certificates tzdata \
     && mkdir -p /data \
     && chown -R shoplist:shoplist /data
 
-COPY shoplist-server-linux-* /tmp/bin/
-RUN arch="$(uname -m)" && \
-    case "$arch" in \
-        x86_64|amd64) cp /tmp/bin/shoplist-server-linux-amd64 /usr/local/bin/server ;; \
-        aarch64|arm64) cp /tmp/bin/shoplist-server-linux-arm64 /usr/local/bin/server ;; \
-        armv7l|armv7|arm|armv6l) cp /tmp/bin/shoplist-server-linux-armv7 /usr/local/bin/server ;; \
-        *) echo "Unsupported architecture: $arch" >&2 && exit 1 ;; \
-    esac && \
-    chmod 0555 /usr/local/bin/server && \
-    rm -rf /tmp/bin
+COPY --chmod=0555 shoplist-server-linux-armv7 /usr/local/bin/server
 
 USER 10001:10001
 WORKDIR /app
