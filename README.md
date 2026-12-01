@@ -41,13 +41,87 @@ Wymagania: Linux (x86_64 lub ARM, np. Raspberry Pi / VPS) z zainstalowanym **Doc
    ```
 6. **Połącz aplikację Android:** wpisz adres serwera (`https://zakupy.twojadomena.pl`) oraz wygenerowany `Invite Token` (lub otwórz `Invite URI`). Kolejnych domowników dodasz przez `invite create --type new_user --role member`.
 
+## Poradnik administratora (tokeny, użytkownicy, urządzenia)
+
+Wszystkie przykłady poniżej zakładają uruchomienie w Dockerze (`docker compose exec server /usr/local/bin/server ...`). Jeśli uruchamiasz binarkę bezpośrednio na hoście, zastąp ten początek przez np. `./shoplist-server-linux-arm64 --db ./data/shoplist.db ...`.
+
+### 1. Tworzenie tokenów i dodawanie domowników
+
+- **Pierwszy administrator (gdy baza jest pusta):**
+  ```bash
+  docker compose exec server /usr/local/bin/server invite create
+  ```
+- **Nowy domownik (rola `member`, token ważny np. 48 godzin):**
+  ```bash
+  docker compose exec server /usr/local/bin/server invite create --type new_user --role member --ttl 48h
+  ```
+- **Kolejne urządzenie istniejącego użytkownika (np. tablet lub nowy telefon):**
+  1. Sprawdź `USER_UUID` użytkownika:
+     ```bash
+     docker compose exec server /usr/local/bin/server user list
+     ```
+  2. Wygeneruj token typu `link_device`:
+     ```bash
+     docker compose exec server /usr/local/bin/server invite create --type link_device --user-id <USER_UUID>
+     ```
+- **Podgląd i unieważnianie nieużytych zaproszeń:**
+  ```bash
+  docker compose exec server /usr/local/bin/server invite list
+  docker compose exec server /usr/local/bin/server invite revoke <INVITE_UUID>
+  ```
+
+### 2. Zarządzanie użytkownikami (`user`)
+
+```bash
+# Lista wszystkich użytkowników (UUID, nazwa, rola, status disabled)
+docker compose exec server /usr/local/bin/server user list
+
+# Tymczasowe zablokowanie konta (unieważnia dostęp, ale zachowuje konto)
+docker compose exec server /usr/local/bin/server user disable <USER_UUID>
+
+# Trwałe usunięcie użytkownika wraz z jego urządzeniami i listami prywatnymi
+docker compose exec server /usr/local/bin/server user delete <USER_UUID>
+```
+
+### 3. Zarządzanie urządzeniami (`device`)
+
+```bash
+# Lista urządzeń (UUID urządzenia, UUID użytkownika, nazwa, last_seen_at)
+docker compose exec server /usr/local/bin/server device list
+
+# Unieważnienie tokenu urządzenia (np. zgubiony telefon — klient dostanie 401 TOKEN_REVOKED)
+docker compose exec server /usr/local/bin/server device revoke <DEVICE_UUID>
+
+# Trwałe usunięcie urządzenia z bazy
+docker compose exec server /usr/local/bin/server device delete <DEVICE_UUID>
+```
+
+### 4. Konserwacja bazy, list i wersja serwera
+
+```bash
+# Sprawdzenie wersji serwera
+docker compose exec server /usr/local/bin/server version
+
+# Ręczne wygaszenie starych pustych/wykreślonych list (domyślnie automatycznie co 5m po 1h)
+docker compose exec server /usr/local/bin/server prune-lists
+
+# Ręczne usunięcie nieaktywnych kont/urządzeń (domyślnie co 6h po 60 dniach bezczynności)
+docker compose exec server /usr/local/bin/server prune
+
+# Ręczna konserwacja SQLite (stare tombstone'y, idempotency_records, zaproszenia + WAL checkpoint + VACUUM)
+docker compose exec server /usr/local/bin/server prune-db
+
+# Ręczne udostępnienie listy innemu użytkownikowi (przydatne przy HOUSEHOLD_SHARED=false)
+docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <USER_UUID>
+```
+
 ## Stack
 
 - **Go** (stdlib `net/http` z routerem wzorców, bez zewnętrznych frameworków webowych)
 - **SQLite** przez `modernc.org/sqlite` (czyste Go, bez CGO) z migracjami wbudowanymi przez `embed`
 - **WebSocket**: `github.com/coder/websocket` (ping/pong 30s/15s, broadcast sygnałów `sync_available` z pominięciem autora)
 - **FCM**: `firebase.google.com/go/v4` (wiadomości `data`-only z oknem grupowania i automatycznym usuwaniem wygasłych tokenów)
-- **Parser przepisów**: `github.com/PuerkitoBio/goquery` (JSON-LD `schema.org/Recipe` + fallback HTML dla `jadlonomia.com` i `aniagotuje.pl`, ochrona SSRF)
+- **Parser przepisów**: `github.com/PuerkitoBio/goquery` (JSON-LD `schema.org/Recipe` + dedykowane parsery HTML dla `jadlonomia.com`, `aniagotuje.pl`, `kwestiasmaku.com` i `rozkoszny.pl`, ochrona SSRF)
 - **Docker**: wieloetapowy build statycznej binarki na bazie `alpine:latest` + reverse proxy `caddy:alpine`
 
 ## Struktura projektu
@@ -113,42 +187,6 @@ chmod +x ./shoplist-server-linux-arm64
    docker compose exec server /usr/local/bin/server invite create
    ```
    Gdy w bazie nie ma jeszcze żadnego użytkownika, domyślnie tworzone jest zaproszenie dla roli `admin`. Wydrukowany `invite_token` (lub `invite_uri`) użyj w aplikacji Android (`POST /api/v1/auth/redeem`).
-
-### Dodatkowe komendy CLI
-
-```bash
-# Utwórz zaproszenie dla kolejnego domownika (member) ważne 48h
-docker compose exec server /usr/local/bin/server invite create --type new_user --role member --ttl 48h
-
-# Utwórz zaproszenie do podpięcia kolejnego urządzenia istniejącego użytkownika
-docker compose exec server /usr/local/bin/server invite create --type link_device --user-id <USER_UUID>
-
-# Lista aktywnych zaproszeń / unieważnienie zaproszenia
-docker compose exec server /usr/local/bin/server invite list
-docker compose exec server /usr/local/bin/server invite revoke <INVITE_UUID>
-
-# Lista urządzeń (z datą ostatniego użycia) / unieważnienie / trwałe usunięcie
-docker compose exec server /usr/local/bin/server device list
-docker compose exec server /usr/local/bin/server device revoke <DEVICE_UUID>
-docker compose exec server /usr/local/bin/server device delete <DEVICE_UUID>
-
-# Lista użytkowników / zablokowanie konta / trwałe usunięcie konta (i prywatnych list)
-docker compose exec server /usr/local/bin/server user list
-docker compose exec server /usr/local/bin/server user disable <USER_UUID>
-docker compose exec server /usr/local/bin/server user delete <USER_UUID>
-
-# Ręczne czyszczenie nieaktywnych kont i urządzeń (domyślnie automatycznie co 6h po 60 dniach bez użycia)
-docker compose exec server /usr/local/bin/server prune
-
-# Ręczne wygaszenie starych pustych/wykreślonych list (domyślnie automatycznie co 5m po 1h bez aktywności)
-docker compose exec server /usr/local/bin/server prune-lists
-
-# Ręczna konserwacja bazy SQLite (czyszczenie starych tombstone'ów, idempotency_records, wygasłych zaproszeń + WAL checkpoint + VACUUM)
-docker compose exec server /usr/local/bin/server prune-db
-
-# Udostępnienie listy innemu użytkownikowi
-docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <USER_UUID>
-```
 
 ## Kopia zapasowa i odtwarzanie SQLite
 
