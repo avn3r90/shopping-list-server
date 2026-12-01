@@ -21,7 +21,7 @@ import (
 	"shoplist-server/internal/sync"
 )
 
-var Version = "0.0.4"
+var Version = "0.1.6"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -48,6 +48,8 @@ func run(args []string) error {
 			return runPruneCLI(args[1:])
 		case "prune-lists":
 			return runPruneListsCLI(args[1:])
+		case "prune-db":
+			return runPruneDBCLI(args[1:])
 		case "serve":
 			args = args[1:]
 		}
@@ -153,6 +155,7 @@ func runServe(args []string) error {
 
 	startInactivityPruner(sigCtx, st, logger)
 	startExpiredListPruner(sigCtx, syncSvc, logger)
+	startDatabaseMaintainer(sigCtx, st, logger)
 
 	select {
 	case err := <-errCh:
@@ -530,6 +533,93 @@ func startInactivityPruner(ctx context.Context, st *store.Store, logger *slog.Lo
 				"ttl", ttl.String(),
 				"deleted_devices", res.DeletedDevices,
 				"deleted_users", res.DeletedUsers,
+			)
+		}
+	}
+
+	runOnce()
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runOnce()
+			}
+		}
+	}()
+}
+
+func defaultTombstoneRetention() time.Duration {
+	if raw := os.Getenv("DB_TOMBSTONE_RETENTION"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 720 * time.Hour // 30 days
+}
+
+func defaultIdempotencyRetention() time.Duration {
+	if raw := os.Getenv("DB_IDEMPOTENCY_RETENTION"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 168 * time.Hour // 7 days
+}
+
+func runPruneDBCLI(args []string) error {
+	fs := flag.NewFlagSet("prune-db", flag.ContinueOnError)
+	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+	tombstoneTTL := fs.Duration("tombstone-ttl", defaultTombstoneRetention(), "Tombstone/invite retention (default 720h = 30d)")
+	idempotencyTTL := fs.Duration("idempotency-ttl", defaultIdempotencyRetention(), "Idempotency record retention (default 168h = 7d)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := openStore(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	res, err := st.PruneDatabase(context.Background(), *tombstoneTTL, *idempotencyTTL, time.Now())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Pruned database: deleted_items=%d deleted_lists=%d deleted_idempotency=%d deleted_invites=%d deleted_ws_tickets=%d min_available_version=%d vacuumed=%v\n",
+		res.DeletedItems, res.DeletedLists, res.DeletedIdempotency, res.DeletedInvites, res.DeletedWSTickets, res.MinAvailableVer, res.Vacuumed)
+	return nil
+}
+
+func startDatabaseMaintainer(ctx context.Context, st *store.Store, logger *slog.Logger) {
+	tombstoneTTL := defaultTombstoneRetention()
+	idempotencyTTL := defaultIdempotencyRetention()
+	interval := 6 * time.Hour
+	if raw := os.Getenv("DB_MAINTENANCE_INTERVAL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			interval = d
+		}
+	}
+
+	runOnce := func() {
+		pruneCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		res, err := st.PruneDatabase(pruneCtx, tombstoneTTL, idempotencyTTL, time.Now())
+		if err != nil {
+			logger.Error("db_maintenance_failed", "err", err)
+			return
+		}
+		if res.DeletedItems > 0 || res.DeletedLists > 0 || res.DeletedIdempotency > 0 || res.DeletedInvites > 0 || res.DeletedWSTickets > 0 || res.Vacuumed {
+			logger.Info("audit_db_maintained",
+				"deleted_items", res.DeletedItems,
+				"deleted_lists", res.DeletedLists,
+				"deleted_idempotency", res.DeletedIdempotency,
+				"deleted_invites", res.DeletedInvites,
+				"deleted_ws_tickets", res.DeletedWSTickets,
+				"min_available_version", res.MinAvailableVer,
+				"vacuumed", res.Vacuumed,
 			)
 		}
 	}

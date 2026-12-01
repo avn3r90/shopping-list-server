@@ -136,7 +136,7 @@ Mapowanie wymagań domenowych na pola JSON:
 | Pole | Typ | Opis |
 |---|---|---|
 | `source_url` | `string` | Kanoniczny URL źródłowego przepisu. |
-| `source_site` | `string` | `"jadlonomia.com"` \| `"aniagotuje.pl"`. |
+| `source_site` | `string` | `"jadlonomia.com"` \| `"aniagotuje.pl"` \| `"kwestiasmaku.com"` \| `"rozkoszny.pl"`. |
 | `title` | `string` | Tytuł przepisu. |
 | `servings` | `number \| null` | Bazowa liczba porcji (np. `4`, `2.5` lub `null`, jeśli nie da się ustalić liczbowo). |
 | `ingredients` | `RecipeIngredient[]` | Lista składników w strukturze umożliwiającej skalowanie po stronie klienta. |
@@ -538,7 +538,7 @@ Przesyła paczkę lokalnych mutacji wykonanych offline/online. Serwer przetwarza
 
 #### `POST /recipes/import`
 
-Pobiera publiczny przepis z `jadlonomia.com` lub `aniagotuje.pl`, parsuje go po stronie serwera (JSON-LD + dedykowane selektory HTML dla grup/notatek/opcjonalności) i zwraca ustrukturyzowaną listę składników. Przeliczanie porcji wykonuje aplikacja na Androidzie na podstawie zwróconych pól `servings` i `ingredients[].qty`.
+Pobiera publiczny przepis z `jadlonomia.com`, `aniagotuje.pl`, `kwestiasmaku.com` lub `rozkoszny.pl`, parsuje go po stronie serwera (JSON-LD + dedykowane selektory HTML dla grup/notatek/opcjonalności) i zwraca ustrukturyzowaną listę składników. Przeliczanie porcji wykonuje aplikacja na Androidzie na podstawie zwróconych pól `servings` i `ingredients[].qty`.
 
 **Request**
 ```json
@@ -592,7 +592,7 @@ Pobiera publiczny przepis z `jadlonomia.com` lub `aniagotuje.pl`, parsuje go po 
 ```
 
 **Zasady bezpieczeństwa (SSRF / walidacja)**:
-- Akceptowane wyłącznie schematy `http://` i `https://` oraz domeny z białej listy: `jadlonomia.com`, `www.jadlonomia.com`, `aniagotuje.pl`, `www.aniagotuje.pl`.
+- Akceptowane wyłącznie schematy `https://` oraz domeny z białej listy: `jadlonomia.com`, `www.jadlonomia.com`, `aniagotuje.pl`, `www.aniagotuje.pl`, `kwestiasmaku.com`, `www.kwestiasmaku.com`, `rozkoszny.pl`, `www.rozkoszny.pl`.
 - Zabrania się podążania za przekierowaniami poza białą listę oraz rozwiązywania adresów prywatnych/lokalnych (RFC 1918, loopback, link-local).
 - Limit czasu pobrania (np. 10 s) i maksymalny rozmiar strony (np. 5 MB).
 
@@ -992,10 +992,10 @@ Wszystkie błędy HTTP zwracają jednolitą strukturę JSON:
 | `409` | `LIST_DELETED` | Próba dodania/zmiany pozycji na liście, która ma `deleted: true` (w `from-recipe` lub w `results[].error` w `POST /changes`). |
 | `409` | `LIST_ALREADY_EXISTS` | Próba użycia `create_list` w `:from-recipe` dla `{id}` listy, która już istnieje na serwerze. |
 | `410` | `SYNC_RESET_REQUIRED` | Parametr `since` w `GET /sync` jest starszy niż najstarsza dostępna historia na serwerze; wymagany pełny re-sync od `since=0`. |
-| `422` | `UNSUPPORTED_RECIPE_SOURCE` | Domena URL nie należy do obsługiwanych źródeł (`jadlonomia.com`, `aniagotuje.pl`). |
+| `422` | `UNSUPPORTED_RECIPE_SOURCE` | Domena URL nie należy do obsługiwanych źródeł (`jadlonomia.com`, `aniagotuje.pl`, `kwestiasmaku.com`, `rozkoszny.pl`). |
 | `422` | `RECIPE_PARSE_FAILED` | Strona została pobrana, ale nie udało się wyodrębnić struktury przepisu (zmiana HTML źródła lub link nie jest przepisem). |
 | `429` | `RATE_LIMITED` | Zbyt wiele żądań w krótkim czasie (np. próby zgadywania tokenu zaproszenia lub masowy import przepisów). Nagłówek `Retry-After` wskazuje czas oczekiwania. |
-| `502` | `RECIPE_FETCH_FAILED` | Serwer źródłowy (`jadlonomia.com` / `aniagotuje.pl`) zwrócił błąd HTTP, timeout lub był nieosiągalny. |
+| `502` | `RECIPE_FETCH_FAILED` | Serwer źródłowy (`jadlonomia.com` / `aniagotuje.pl` / `kwestiasmaku.com` / `rozkoszny.pl`) zwrócił błąd HTTP, timeout lub był nieosiągalny. |
 | `500` | `INTERNAL_ERROR` | Nieoczekiwany błąd wewnętrzny serwera. |
 
 ---

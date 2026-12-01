@@ -28,6 +28,10 @@ var defaultAllowedHosts = []string{
 	"www.jadlonomia.com",
 	"aniagotuje.pl",
 	"www.aniagotuje.pl",
+	"kwestiasmaku.com",
+	"www.kwestiasmaku.com",
+	"rozkoszny.pl",
+	"www.rozkoszny.pl",
 }
 
 // ParseAllowedDomains parses RECIPE_ALLOWED_DOMAINS env var or returns defaults.

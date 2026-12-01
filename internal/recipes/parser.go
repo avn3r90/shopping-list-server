@@ -70,8 +70,10 @@ var (
 	pureUnicodeRe     = regexp.MustCompile(`^([½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])(?:\s+|$)(.*)$`)
 	mixedASCIIFracRe  = regexp.MustCompile(`^(\d+)\s+(\d+)/(\d+)(?:\s+|$)(.*)$`)
 	pureASCIIFracRe   = regexp.MustCompile(`^(\d+)/(\d+)(?:\s+|$)(.*)$`)
-	decimalPrefixRe   = regexp.MustCompile(`^(\d+(?:[.,]\d+)?)(?:\s+|$)(.*)$`)
-	approxPrefixRe    = regexp.MustCompile(`(?i)^(?:ok\.?|około|mniej więcej)\s+`)
+	decimalPrefixRe     = regexp.MustCompile(`^(\d+(?:[.,]\d+)?)(?:\s+|$)(.*)$`)
+	approxPrefixRe      = regexp.MustCompile(`(?i)^(?:ok\.?|około|mniej więcej)\s+`)
+	rozkosznyStepRe     = regexp.MustCompile(`^\d+\.\s+`)
+	rozkosznyServingsRe = regexp.MustCompile(`(?i)(?:porcj|osób|osob|kawałk|sztuk|bułk|bułek|słoik|babeczk|naleśnik)`)
 )
 
 const (
@@ -90,8 +92,18 @@ func ParseHTML(r io.Reader, sourceURL, sourceSite string) (*RecipeImport, error)
 		return nil, fmt.Errorf("%w: invalid HTML: %v", ErrRecipeParseFailed, err)
 	}
 
+	if sourceSite == "kwestiasmaku.com" {
+		if rec := parseKwestiaSmaku(doc, sourceURL, sourceSite); rec != nil {
+			return clampRecipeLimits(rec), nil
+		}
+	}
 	if rec := parseFromJSONLD(doc, sourceURL, sourceSite); rec != nil {
 		return clampRecipeLimits(rec), nil
+	}
+	if sourceSite == "rozkoszny.pl" {
+		if rec := parseRozkoszny(doc, sourceURL, sourceSite); rec != nil {
+			return clampRecipeLimits(rec), nil
+		}
 	}
 	if rec := parseFromHTMLBlocks(doc, sourceURL, sourceSite); rec != nil {
 		return clampRecipeLimits(rec), nil
@@ -402,6 +414,197 @@ func parseFromHTMLBlocks(doc *goquery.Document, sourceURL, sourceSite string) *R
 		Servings:    servings,
 		Ingredients: ingredients,
 	}
+}
+
+func parseKwestiaSmaku(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {
+	title := extractHTMLTitle(doc)
+	if title == "" {
+		return nil
+	}
+
+	cont := doc.Find(".field-name-field-skladniki").First()
+	if cont.Length() == 0 {
+		return nil
+	}
+
+	var servings *float64
+	if porcje := doc.Find(".field-name-field-ilosc-porcji").First(); porcje.Length() > 0 {
+		servings = parseServingsText(cleanText(porcje.Text()))
+	}
+	if servings == nil {
+		servings = extractServingsFromHTML(doc)
+	}
+
+	var rawLines []string
+	collectKwestiaSmakuLines(cont, &rawLines)
+
+	ingredients := normalizeIngredientLines(rawLines)
+	if len(ingredients) == 0 {
+		return nil
+	}
+
+	return &RecipeImport{
+		SourceURL:   sourceURL,
+		SourceSite:  sourceSite,
+		Title:       title,
+		Servings:    servings,
+		Ingredients: ingredients,
+	}
+}
+
+func collectKwestiaSmakuLines(sel *goquery.Selection, lines *[]string) {
+	if sel.HasClass("field-label") {
+		return
+	}
+	if sel.HasClass("wyroznione") {
+		if txt := cleanText(sel.Text()); txt != "" {
+			*lines = append(*lines, ensureColon(txt))
+		}
+		return
+	}
+
+	tag := goquery.NodeName(sel)
+	switch tag {
+	case "ul", "ol":
+		sel.Find("li").Each(func(_ int, li *goquery.Selection) {
+			if t := cleanText(li.Text()); t != "" {
+				*lines = append(*lines, t)
+			}
+		})
+	case "h2", "h3", "h4", "h5":
+		if txt := cleanText(sel.Text()); txt != "" && !strings.HasPrefix(strings.ToLower(txt), "składniki") {
+			*lines = append(*lines, ensureColon(txt))
+		}
+	case "p":
+		txt := cleanText(sel.Text())
+		if txt == "" {
+			return
+		}
+		if strings.HasSuffix(txt, ":") || (sel.Find("strong, b").Length() > 0 && cleanText(sel.Find("strong, b").Text()) == txt) {
+			*lines = append(*lines, ensureColon(txt))
+			return
+		}
+		htmlFrag, _ := sel.Html()
+		for _, part := range splitBR(htmlFrag) {
+			if p := cleanText(stripTags(part)); p != "" {
+				*lines = append(*lines, p)
+			}
+		}
+	default:
+		sel.Children().Each(func(_ int, child *goquery.Selection) {
+			collectKwestiaSmakuLines(child, lines)
+		})
+	}
+}
+
+func parseRozkoszny(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {
+	title := extractHTMLTitle(doc)
+	if title == "" {
+		return nil
+	}
+
+	var servings *float64
+	var rawLines []string
+	blockIdx := 0
+
+	doc.Find("p.has-background").EachWithBreak(func(_ int, p *goquery.Selection) bool {
+		htmlFrag, _ := p.Html()
+		parts := splitBR(htmlFrag)
+		if len(parts) == 0 {
+			return true
+		}
+
+		// Stop once we reach the numbered preparation steps block.
+		firstClean := cleanText(stripTags(parts[0]))
+		if rozkosznyStepRe.MatchString(firstClean) {
+			return len(rawLines) == 0
+		}
+
+		var blockLines []string
+		isFirstBlock := blockIdx == 0
+		blockIdx++
+
+		for i, rawPart := range parts {
+			line := cleanText(stripTags(rawPart))
+			if line == "" {
+				continue
+			}
+			trimmedPart := strings.TrimSpace(rawPart)
+			isStrong := strings.HasPrefix(strings.ToLower(trimmedPart), "<strong") || strings.HasPrefix(strings.ToLower(trimmedPart), "<b")
+			isEm := strings.HasPrefix(strings.ToLower(trimmedPart), "<em")
+
+			if isFirstBlock && len(blockLines) == 0 && i == 0 && isStrong && len(parts) > 1 {
+				// First block often starts with <strong>Recipe Title</strong><br><em>N porcji</em>
+				nextClean := cleanText(stripTags(parts[1]))
+				if strings.EqualFold(line, title) || rozkosznyServingsRe.MatchString(nextClean) || strings.HasPrefix(strings.ToLower(strings.TrimSpace(parts[1])), "<em") {
+					continue
+				}
+			}
+
+			if isFirstBlock && (isEm || rozkosznyServingsRe.MatchString(line)) {
+				if parsed := parseServingsText(line); parsed != nil {
+					if servings == nil {
+						servings = parsed
+					}
+					continue
+				}
+			}
+
+			if len(blockLines) == 0 && isRozkosznyGroupHeading(line) {
+				blockLines = append(blockLines, ensureColon(line))
+			} else {
+				blockLines = append(blockLines, line)
+			}
+		}
+
+		rawLines = append(rawLines, blockLines...)
+		return true
+	})
+
+	if servings == nil {
+		servings = extractServingsFromHTML(doc)
+	}
+
+	ingredients := normalizeIngredientLines(rawLines)
+	if len(ingredients) == 0 {
+		return nil
+	}
+
+	return &RecipeImport{
+		SourceURL:   sourceURL,
+		SourceSite:  sourceSite,
+		Title:       title,
+		Servings:    servings,
+		Ingredients: ingredients,
+	}
+}
+
+func isRozkosznyGroupHeading(line string) bool {
+	if strings.HasSuffix(line, ":") {
+		return true
+	}
+	if len([]rune(line)) > 60 {
+		return false
+	}
+	if _, _, ok := parseLeadingQuantity(line); ok {
+		return false
+	}
+	lower := strings.ToLower(line)
+	if strings.Contains(lower, "do smaku") ||
+		strings.Contains(lower, "według uznania") ||
+		strings.Contains(lower, "wg uznania") ||
+		strings.Contains(lower, "opcjonalnie") ||
+		strings.Contains(lower, "szczypta") ||
+		strings.Contains(line, ",") {
+		return false
+	}
+	fields := strings.Fields(lower)
+	if len(fields) > 0 {
+		if _, isUnit := knownUnits[fields[0]]; isUnit {
+			return false
+		}
+	}
+	return true
 }
 
 func collectLinesFromContainer(cont *goquery.Selection, servings **float64) []string {

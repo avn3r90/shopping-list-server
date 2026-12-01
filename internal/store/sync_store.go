@@ -43,6 +43,7 @@ type ListUpsertPayload struct {
 	Name      string `json:"name"`
 	SortOrder int    `json:"sort_order"`
 	IsPrivate *bool  `json:"is_private"`
+	IsPinned  *bool  `json:"is_pinned"`
 }
 
 type ItemUpsertPayload struct {
@@ -94,6 +95,16 @@ type ExpiredListsResult struct {
 	ExpiredListIDs []string
 }
 
+type DatabasePruneResult struct {
+	DeletedItems       int64
+	DeletedLists       int64
+	DeletedIdempotency int64
+	DeletedInvites     int64
+	DeletedWSTickets   int64
+	MinAvailableVer    int64
+	Vacuumed           bool
+}
+
 // GetSyncDelta returns changes strictly newer than since for lists the user is a member of.
 func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, limit int, now time.Time) (*SyncDelta, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -114,7 +125,7 @@ func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, li
 
 	fetchLimit := limit + 1
 	listRows, err := tx.QueryContext(ctx, `
-		SELECT sl.id, sl.name, sl.sort_order, sl.is_private, sl.deleted, sl.updated_at, sl.updated_by_user_id, sl.updated_by_device_id, sl.version
+		SELECT sl.id, sl.name, sl.sort_order, sl.is_private, sl.is_pinned, sl.deleted, sl.updated_at, sl.updated_by_user_id, sl.updated_by_device_id, sl.version
 		FROM shopping_lists sl
 		JOIN list_members lm ON lm.list_id = sl.id
 		WHERE lm.user_id = ? AND sl.version > ? AND sl.version <= ?
@@ -127,13 +138,14 @@ func (s *Store) GetSyncDelta(ctx context.Context, userID string, since int64, li
 	var allLists []ShoppingList
 	for listRows.Next() {
 		var l ShoppingList
-		var privInt, delInt int
+		var privInt, pinInt, delInt int
 		var updStr string
-		if err := listRows.Scan(&l.ID, &l.Name, &l.SortOrder, &privInt, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version); err != nil {
+		if err := listRows.Scan(&l.ID, &l.Name, &l.SortOrder, &privInt, &pinInt, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version); err != nil {
 			_ = listRows.Close()
 			return nil, fmt.Errorf("scan list delta: %w", err)
 		}
 		l.IsPrivate = privInt != 0
+		l.IsPinned = pinInt != 0
 		l.Deleted = delInt != 0
 		t, err := ParseTime(updStr)
 		if err != nil {
@@ -687,6 +699,7 @@ func (s *Store) PruneExpiredLists(ctx context.Context, ttl time.Duration, now ti
 		       COALESCE((SELECT MAX(si.updated_at) FROM shopping_items si WHERE si.list_id = sl.id), sl.updated_at) AS max_item_upd
 		FROM shopping_lists sl
 		WHERE sl.deleted = 0
+		  AND sl.is_pinned = 0
 		  AND sl.id != ?
 		  AND NOT EXISTS (
 		      SELECT 1
@@ -767,6 +780,158 @@ func (s *Store) PruneExpiredLists(ctx context.Context, ttl time.Duration, now ti
 	return out, nil
 }
 
+// PruneDatabase removes old soft-deleted tombstones (advancing min_available_version so
+// stale clients receive 410 SYNC_RESET_REQUIRED), expired idempotency records, old invites,
+// and expired/used WebSocket tickets, then checkpoints WAL and vacuums free pages.
+func (s *Store) PruneDatabase(ctx context.Context, tombstoneRetention, idempotencyRetention time.Duration, now time.Time) (DatabasePruneResult, error) {
+	var res DatabasePruneResult
+	nowUTC := now.UTC().Truncate(time.Millisecond)
+	nowStr := FormatTime(nowUTC)
+	tombstoneCutoff := FormatTime(nowUTC.Add(-tombstoneRetention))
+	idempotencyCutoff := FormatTime(nowUTC.Add(-idempotencyRetention))
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var maxPurgedVer int64
+	var maxItemVer int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(version), 0)
+		FROM shopping_items
+		WHERE deleted = 1 AND updated_at <= ?
+	`, tombstoneCutoff).Scan(&maxItemVer); err != nil {
+		return res, fmt.Errorf("query max purged item version: %w", err)
+	}
+	if maxItemVer > maxPurgedVer {
+		maxPurgedVer = maxItemVer
+	}
+
+	delItemsRes, err := tx.ExecContext(ctx, `
+		DELETE FROM shopping_items
+		WHERE deleted = 1 AND updated_at <= ?
+	`, tombstoneCutoff)
+	if err != nil {
+		return res, fmt.Errorf("delete old item tombstones: %w", err)
+	}
+	res.DeletedItems, _ = delItemsRes.RowsAffected()
+
+	listRows, err := tx.QueryContext(ctx, `
+		SELECT sl.id, sl.version
+		FROM shopping_lists sl
+		WHERE sl.deleted = 1
+		  AND sl.id != ?
+		  AND sl.updated_at <= ?
+		  AND NOT EXISTS (
+		      SELECT 1 FROM shopping_items si
+		      WHERE si.list_id = sl.id AND si.updated_at > ?
+		  )
+	`, DefaultShoppingListID, tombstoneCutoff, tombstoneCutoff)
+	if err != nil {
+		return res, fmt.Errorf("query old list tombstones: %w", err)
+	}
+	type purgedList struct {
+		id  string
+		ver int64
+	}
+	var toPurge []purgedList
+	for listRows.Next() {
+		var pl purgedList
+		if err := listRows.Scan(&pl.id, &pl.ver); err != nil {
+			_ = listRows.Close()
+			return res, err
+		}
+		toPurge = append(toPurge, pl)
+		if pl.ver > maxPurgedVer {
+			maxPurgedVer = pl.ver
+		}
+	}
+	if err := listRows.Err(); err != nil {
+		_ = listRows.Close()
+		return res, err
+	}
+	_ = listRows.Close()
+
+	for _, pl := range toPurge {
+		var maxRemItemVer int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM shopping_items WHERE list_id = ?`, pl.id).Scan(&maxRemItemVer); err != nil {
+			return res, fmt.Errorf("query remaining item version for list %s: %w", pl.id, err)
+		}
+		if maxRemItemVer > maxPurgedVer {
+			maxPurgedVer = maxRemItemVer
+		}
+		remRes, err := tx.ExecContext(ctx, `DELETE FROM shopping_items WHERE list_id = ?`, pl.id)
+		if err != nil {
+			return res, fmt.Errorf("delete items of purged list %s: %w", pl.id, err)
+		}
+		if n, _ := remRes.RowsAffected(); n > 0 {
+			res.DeletedItems += n
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM list_members WHERE list_id = ?`, pl.id); err != nil {
+			return res, fmt.Errorf("delete members of purged list %s: %w", pl.id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM shopping_lists WHERE id = ?`, pl.id); err != nil {
+			return res, fmt.Errorf("delete list tombstone %s: %w", pl.id, err)
+		}
+		res.DeletedLists++
+	}
+
+	if maxPurgedVer > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sync_state
+			SET min_available_version = CASE
+				WHEN min_available_version < ? THEN ?
+				ELSE min_available_version
+			END
+			WHERE id = 1
+		`, maxPurgedVer, maxPurgedVer); err != nil {
+			return res, fmt.Errorf("advance min_available_version: %w", err)
+		}
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT min_available_version FROM sync_state WHERE id = 1`).Scan(&res.MinAvailableVer); err != nil {
+		return res, fmt.Errorf("read min_available_version: %w", err)
+	}
+
+	idemRes, err := tx.ExecContext(ctx, `DELETE FROM idempotency_records WHERE created_at <= ?`, idempotencyCutoff)
+	if err != nil {
+		return res, fmt.Errorf("delete old idempotency_records: %w", err)
+	}
+	res.DeletedIdempotency, _ = idemRes.RowsAffected()
+
+	invRes, err := tx.ExecContext(ctx, `
+		DELETE FROM invites
+		WHERE expires_at <= ? OR (redeemed_at IS NOT NULL AND redeemed_at <= ?)
+	`, tombstoneCutoff, tombstoneCutoff)
+	if err != nil {
+		return res, fmt.Errorf("delete old invites: %w", err)
+	}
+	res.DeletedInvites, _ = invRes.RowsAffected()
+
+	wsRes, err := tx.ExecContext(ctx, `DELETE FROM ws_tickets WHERE expires_at <= ? OR used_at IS NOT NULL`, nowStr)
+	if err != nil {
+		return res, fmt.Errorf("delete expired ws_tickets: %w", err)
+	}
+	res.DeletedWSTickets, _ = wsRes.RowsAffected()
+
+	if err := tx.Commit(); err != nil {
+		return res, fmt.Errorf("commit db prune: %w", err)
+	}
+
+	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	var freePages int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freePages); err == nil && freePages > 0 {
+		if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
+			return res, fmt.Errorf("vacuum db: %w", err)
+		}
+		res.Vacuumed = true
+		_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+
+	return res, nil
+}
+
 func (s *Store) processSingleMutation(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -818,6 +983,7 @@ func (s *Store) processSingleMutation(
 			return MutationResult{}, "", false, err
 		}
 		isPrivate := false
+		isPinned := false
 		if found {
 			ok, err := isListMemberTx(ctx, tx, m.EntityID, userID)
 			if err != nil {
@@ -830,6 +996,10 @@ func (s *Store) processSingleMutation(
 				return reject("VALIDATION_ERROR", "list privacy cannot be changed after creation"), "", false, nil
 			}
 			isPrivate = existing.IsPrivate
+			isPinned = existing.IsPinned
+			if p.IsPinned != nil {
+				isPinned = *p.IsPinned
+			}
 			if !lwwWins(updatedAt, deviceID, existing.UpdatedAt, existing.UpdatedByDeviceID) {
 				return MutationResult{
 					MutationID: m.MutationID,
@@ -842,6 +1012,9 @@ func (s *Store) processSingleMutation(
 		} else {
 			if p.IsPrivate != nil && m.EntityID != DefaultShoppingListID {
 				isPrivate = *p.IsPrivate
+			}
+			if p.IsPinned != nil {
+				isPinned = *p.IsPinned
 			}
 			cnt, err := countActiveListsForUserTx(ctx, tx, userID)
 			if err != nil {
@@ -858,6 +1031,7 @@ func (s *Store) processSingleMutation(
 			Name:              name,
 			SortOrder:         p.SortOrder,
 			IsPrivate:         isPrivate,
+			IsPinned:          isPinned,
 			Deleted:           false,
 			UpdatedAt:         updatedAt,
 			UpdatedByUserID:   userID,
@@ -910,10 +1084,12 @@ func (s *Store) processSingleMutation(
 		name := ""
 		sortOrder := 0
 		isPrivate := false
+		isPinned := false
 		if found {
 			name = existing.Name
 			sortOrder = existing.SortOrder
 			isPrivate = existing.IsPrivate
+			isPinned = existing.IsPinned
 		}
 		*currentVersion++
 		rec := ShoppingList{
@@ -921,6 +1097,7 @@ func (s *Store) processSingleMutation(
 			Name:              name,
 			SortOrder:         sortOrder,
 			IsPrivate:         isPrivate,
+			IsPinned:          isPinned,
 			Deleted:           true,
 			UpdatedAt:         updatedAt,
 			UpdatedByUserID:   userID,
@@ -1201,13 +1378,13 @@ func lwwWins(inTime time.Time, inDeviceID string, curTime time.Time, curDeviceID
 
 func getListTx(ctx context.Context, tx *sql.Tx, id string) (ShoppingList, bool, error) {
 	var l ShoppingList
-	var privInt, delInt int
+	var privInt, pinInt, delInt int
 	var updStr string
 	err := tx.QueryRowContext(ctx, `
-		SELECT id, name, sort_order, is_private, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
+		SELECT id, name, sort_order, is_private, is_pinned, deleted, updated_at, updated_by_user_id, updated_by_device_id, version
 		FROM shopping_lists
 		WHERE id = ?
-	`, id).Scan(&l.ID, &l.Name, &l.SortOrder, &privInt, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version)
+	`, id).Scan(&l.ID, &l.Name, &l.SortOrder, &privInt, &pinInt, &delInt, &updStr, &l.UpdatedByUserID, &l.UpdatedByDeviceID, &l.Version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ShoppingList{}, false, nil
 	}
@@ -1215,6 +1392,7 @@ func getListTx(ctx context.Context, tx *sql.Tx, id string) (ShoppingList, bool, 
 		return ShoppingList{}, false, fmt.Errorf("get list %s: %w", id, err)
 	}
 	l.IsPrivate = privInt != 0
+	l.IsPinned = pinInt != 0
 	l.Deleted = delInt != 0
 	t, err := ParseTime(updStr)
 	if err != nil {
@@ -1225,26 +1403,30 @@ func getListTx(ctx context.Context, tx *sql.Tx, id string) (ShoppingList, bool, 
 }
 
 func upsertListTx(ctx context.Context, tx *sql.Tx, l ShoppingList) error {
-	privInt, delInt := 0, 0
+	privInt, pinInt, delInt := 0, 0, 0
 	if l.IsPrivate {
 		privInt = 1
+	}
+	if l.IsPinned {
+		pinInt = 1
 	}
 	if l.Deleted {
 		delInt = 1
 	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO shopping_lists (id, name, sort_order, is_private, deleted, updated_at, updated_by_user_id, updated_by_device_id, version)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO shopping_lists (id, name, sort_order, is_private, is_pinned, deleted, updated_at, updated_by_user_id, updated_by_device_id, version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			sort_order = excluded.sort_order,
 			is_private = excluded.is_private,
+			is_pinned = excluded.is_pinned,
 			deleted = excluded.deleted,
 			updated_at = excluded.updated_at,
 			updated_by_user_id = excluded.updated_by_user_id,
 			updated_by_device_id = excluded.updated_by_device_id,
 			version = excluded.version
-	`, l.ID, l.Name, l.SortOrder, privInt, delInt, FormatTime(l.UpdatedAt), l.UpdatedByUserID, l.UpdatedByDeviceID, l.Version)
+	`, l.ID, l.Name, l.SortOrder, privInt, pinInt, delInt, FormatTime(l.UpdatedAt), l.UpdatedByUserID, l.UpdatedByDeviceID, l.Version)
 	return err
 }
 

@@ -1000,3 +1000,243 @@ func TestPrivateListsIsolationAndLinkDevice(t *testing.T) {
 		t.Fatalf("expected expired privList tombstone with IsPrivate=true in u1 delta, got %+v", deltaU1AfterExp.Lists)
 	}
 }
+
+func TestPinnedListsUpsertAndPruneProtection(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	u1, d1, _ := createUserAndDevice(t, st, "Tomek", "admin", "Phone1")
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-2 * time.Hour)
+
+	pinnedEmptyID := "50000000-0000-4000-8000-000000000001"
+	pinnedCheckedID := "50000000-0000-4000-8000-000000000002"
+	unpinnedLaterPinnedID := "50000000-0000-4000-8000-000000000003"
+
+	// Create 2 pinned lists (empty + fully checked) and 1 unpinned list at oldTime (2h ago).
+	_, err := st.ApplyMutations(ctx, u1.ID, d1.ID, now, []store.MutationInput{
+		{
+			MutationID: "60000000-0000-4000-8000-000000000001",
+			Type:       "list_upsert",
+			EntityID:   pinnedEmptyID,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Stała pusta", "sort_order": 1, "is_pinned": true}),
+		},
+		{
+			MutationID: "60000000-0000-4000-8000-000000000002",
+			Type:       "list_upsert",
+			EntityID:   pinnedCheckedID,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Stała wykreślona", "sort_order": 2, "is_pinned": true}),
+		},
+		{
+			MutationID: "60000000-0000-4000-8000-000000000003",
+			Type:       "item_upsert",
+			EntityID:   "61000000-0000-4000-8000-000000000001",
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"list_id": pinnedCheckedID, "name": "kawa", "checked": true}),
+		},
+		{
+			MutationID: "60000000-0000-4000-8000-000000000004",
+			Type:       "list_upsert",
+			EntityID:   unpinnedLaterPinnedID,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Zwykła", "sort_order": 3}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pin existing unpinned list, and rename pinnedEmptyID without sending is_pinned (should preserve true).
+	outEdit, err := st.ApplyMutations(ctx, u1.ID, d1.ID, now, []store.MutationInput{
+		{
+			MutationID: "60000000-0000-4000-8000-000000000005",
+			Type:       "list_upsert",
+			EntityID:   unpinnedLaterPinnedID,
+			UpdatedAt:  store.FormatTime(oldTime.Add(time.Minute)),
+			Payload:    mustRaw(t, map[string]any{"name": "Przypięta później", "sort_order": 3, "is_pinned": true}),
+		},
+		{
+			MutationID: "60000000-0000-4000-8000-000000000006",
+			Type:       "list_upsert",
+			EntityID:   pinnedEmptyID,
+			UpdatedAt:  store.FormatTime(oldTime.Add(time.Minute)),
+			Payload:    mustRaw(t, map[string]any{"name": "Stała pusta po edycji", "sort_order": 1}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range outEdit.Results {
+		if r.Status != "applied" {
+			t.Fatalf("expected edit to apply, got %+v", r)
+		}
+		rec, ok := r.Record.(store.ShoppingList)
+		if !ok || !rec.IsPinned {
+			t.Fatalf("expected IsPinned=true on %s, got %+v", r.EntityID, r.Record)
+		}
+	}
+
+	// PruneExpiredLists must NOT expire any of the 3 pinned lists.
+	res1, err := st.PruneExpiredLists(ctx, 1*time.Hour, now)
+	if err != nil {
+		t.Fatalf("PruneExpiredLists error: %v", err)
+	}
+	if len(res1.ExpiredListIDs) != 0 {
+		t.Fatalf("expected 0 expired lists while all are pinned, got %+v", res1.ExpiredListIDs)
+	}
+
+	// Unpin pinnedEmptyID and check delta + PruneExpiredLists after 1h.
+	unpinTime := now.Add(5 * time.Minute)
+	outUnpin, err := st.ApplyMutations(ctx, u1.ID, d1.ID, unpinTime, []store.MutationInput{
+		{
+			MutationID: "60000000-0000-4000-8000-000000000007",
+			Type:       "list_upsert",
+			EntityID:   pinnedEmptyID,
+			UpdatedAt:  store.FormatTime(unpinTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Stała pusta po edycji", "sort_order": 1, "is_pinned": false}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpinnedRec, ok := outUnpin.Results[0].Record.(store.ShoppingList)
+	if !ok || unpinnedRec.IsPinned {
+		t.Fatalf("expected IsPinned=false after unpinning, got %+v", outUnpin.Results[0].Record)
+	}
+
+	res2, err := st.PruneExpiredLists(ctx, 1*time.Hour, unpinTime.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("PruneExpiredLists after unpin error: %v", err)
+	}
+	if len(res2.ExpiredListIDs) != 1 || res2.ExpiredListIDs[0] != pinnedEmptyID {
+		t.Fatalf("expected only unpinned %s to expire, got %+v", pinnedEmptyID, res2.ExpiredListIDs)
+	}
+
+	delta, err := st.GetSyncDelta(ctx, u1.ID, 0, 100, unpinTime.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]store.ShoppingList)
+	for _, l := range delta.Lists {
+		byID[l.ID] = l
+	}
+	if !byID[pinnedEmptyID].Deleted || byID[pinnedEmptyID].IsPinned {
+		t.Fatalf("expected unpinned list to be deleted with IsPinned=false, got %+v", byID[pinnedEmptyID])
+	}
+	if byID[pinnedCheckedID].Deleted || !byID[pinnedCheckedID].IsPinned {
+		t.Fatalf("expected pinnedCheckedID to remain active and pinned, got %+v", byID[pinnedCheckedID])
+	}
+	if byID[unpinnedLaterPinnedID].Deleted || !byID[unpinnedLaterPinnedID].IsPinned {
+		t.Fatalf("expected unpinnedLaterPinnedID to remain active and pinned, got %+v", byID[unpinnedLaterPinnedID])
+	}
+}
+
+func TestPruneDatabaseRetentionAndSyncReset(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	u1, d1, _ := createUserAndDevice(t, st, "Tomek", "admin", "Phone1")
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-35 * 24 * time.Hour)
+	recentTime := now.Add(-2 * 24 * time.Hour)
+
+	oldListID := "70000000-0000-4000-8000-000000000001"
+	recentDeletedListID := "70000000-0000-4000-8000-000000000002"
+	oldDeletedItemID := "71000000-0000-4000-8000-000000000001"
+	oldCheckedItemOnOldListID := "71000000-0000-4000-8000-000000000002"
+
+	// Create old list + checked item, then expire oldListID at oldTime.
+	// Also create & delete an item on Zakupy at oldTime, plus a recent deleted list at recentTime.
+	_, err := st.ApplyMutations(ctx, u1.ID, d1.ID, oldTime, []store.MutationInput{
+		{
+			MutationID: "80000000-0000-4000-8000-000000000001",
+			Type:       "list_upsert",
+			EntityID:   oldListID,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Stara lista", "sort_order": 1}),
+		},
+		{
+			MutationID: "80000000-0000-4000-8000-000000000002",
+			Type:       "item_upsert",
+			EntityID:   oldCheckedItemOnOldListID,
+			UpdatedAt:  store.FormatTime(oldTime),
+			Payload:    mustRaw(t, map[string]any{"list_id": oldListID, "name": "masło", "checked": true}),
+		},
+		{
+			MutationID: "80000000-0000-4000-8000-000000000003",
+			Type:       "list_delete",
+			EntityID:   oldListID,
+			UpdatedAt:  store.FormatTime(oldTime.Add(time.Hour)),
+			Payload:    mustRaw(t, map[string]any{}),
+		},
+		{
+			MutationID: "80000000-0000-4000-8000-000000000004",
+			Type:       "item_delete",
+			EntityID:   oldDeletedItemID,
+			UpdatedAt:  store.FormatTime(oldTime.Add(time.Hour)),
+			Payload:    mustRaw(t, map[string]any{"list_id": store.DefaultShoppingListID}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = st.ApplyMutations(ctx, u1.ID, d1.ID, recentTime, []store.MutationInput{
+		{
+			MutationID: "80000000-0000-4000-8000-000000000005",
+			Type:       "list_upsert",
+			EntityID:   recentDeletedListID,
+			UpdatedAt:  store.FormatTime(recentTime),
+			Payload:    mustRaw(t, map[string]any{"name": "Świeża usunięta", "sort_order": 2}),
+		},
+		{
+			MutationID: "80000000-0000-4000-8000-000000000006",
+			Type:       "list_delete",
+			EntityID:   recentDeletedListID,
+			UpdatedAt:  store.FormatTime(recentTime.Add(time.Minute)),
+			Payload:    mustRaw(t, map[string]any{}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.PruneDatabase(ctx, 30*24*time.Hour, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatalf("PruneDatabase error: %v", err)
+	}
+	if res.DeletedLists != 1 {
+		t.Fatalf("expected 1 purged list tombstone, got %+v", res)
+	}
+	if res.DeletedItems != 2 {
+		t.Fatalf("expected 2 purged items (oldDeletedItemID + oldCheckedItemOnOldListID), got %+v", res)
+	}
+	if res.DeletedIdempotency != 4 {
+		t.Fatalf("expected 4 purged idempotency records, got %+v", res)
+	}
+	if res.MinAvailableVer == 0 {
+		t.Fatalf("expected MinAvailableVer > 0 after purging tombstones, got %+v", res)
+	}
+
+	// Stale client with since=0 must now receive ErrSyncResetRequired (410 SYNC_RESET_REQUIRED).
+	if _, err := st.GetSyncDelta(ctx, u1.ID, 0, 100, now); !errors.Is(err, store.ErrSyncResetRequired) {
+		t.Fatalf("expected ErrSyncResetRequired for since=0 after purge, got %v", err)
+	}
+
+	// Client at MinAvailableVer can sync normally and still sees recentDeletedListID tombstone.
+	delta, err := st.GetSyncDelta(ctx, u1.ID, res.MinAvailableVer, 100, now)
+	if err != nil {
+		t.Fatalf("GetSyncDelta at MinAvailableVer error: %v", err)
+	}
+	var foundRecent bool
+	for _, l := range delta.Lists {
+		if l.ID == recentDeletedListID && l.Deleted {
+			foundRecent = true
+		}
+	}
+	if !foundRecent {
+		t.Fatalf("expected recentDeletedListID tombstone to be preserved, got %+v", delta.Lists)
+	}
+}

@@ -74,6 +74,7 @@ type ShoppingList struct {
 	Name              string    `json:"name"`
 	SortOrder         int       `json:"sort_order"`
 	IsPrivate         bool      `json:"is_private"`
+	IsPinned          bool      `json:"is_pinned"`
 	Deleted           bool      `json:"deleted"`
 	UpdatedAt         time.Time `json:"updated_at"`
 	UpdatedByUserID   string    `json:"updated_by_user_id"`

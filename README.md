@@ -2,6 +2,45 @@
 
 Samohostowany serwer API `v1` dla wspólnych list zakupów (offline-first) zgodny z kontraktem [`./API.md`](./API.md).
 
+## Szybki start (własny serwer w 5 minut)
+
+Wymagania: Linux (x86_64 lub ARM, np. Raspberry Pi / VPS) z zainstalowanym **Docker** i **Docker Compose** oraz otwarte porty `80`/`443` (lub własne reverse proxy / Tailscale).
+
+1. **Sklonuj repozytorium i przejdź do katalogu projektu:**
+   ```bash
+   git clone http://git.ez/fi9o/shopping-list-server.git
+   cd shopping-list-server
+   ```
+2. **Skonfiguruj plik `.env`:**
+   ```bash
+   cp .env.example .env
+   ```
+   Edytuj `.env` i ustaw `DOMAIN`:
+   - **Publiczna domena z własnym certyfikatem Let's Encrypt (bez innego proxy przed Caddy):**
+     ```env
+     DOMAIN=https://zakupy.twojadomena.pl
+     ```
+   - **Za zewnętrznym reverse proxy, które samo terminuje HTTPS (np. Nginx / inne Caddy / Cloudflare / Tailscale):**
+     ```env
+     DOMAIN=http://zakupy.twojadomena.pl
+     ```
+     *(Zapobiega to pętli przekierowań `308` między zewnętrznym proxy a wewnętrznym Caddy).*
+   - **Lokalnie w sieci LAN / do testów:** zostaw `DOMAIN=localhost`.
+3. **Uruchom serwer i Caddy:**
+   ```bash
+   docker compose up -d --build
+   ```
+4. **Sprawdź działanie API:**
+   ```bash
+   curl -i https://zakupy.twojadomena.pl/api/v1/health
+   # oczekiwane: HTTP 200 {"api_version":"v1",...,"status":"ok"}
+   ```
+5. **Wygeneruj pierwszy token zaproszenia (administrator):**
+   ```bash
+   docker compose exec server /usr/local/bin/server invite create
+   ```
+6. **Połącz aplikację Android:** wpisz adres serwera (`https://zakupy.twojadomena.pl`) oraz wygenerowany `Invite Token` (lub otwórz `Invite URI`). Kolejnych domowników dodasz przez `invite create --type new_user --role member`.
+
 ## Stack
 
 - **Go** (stdlib `net/http` z routerem wzorców, bez zewnętrznych frameworków webowych)
@@ -14,8 +53,8 @@ Samohostowany serwer API `v1` dla wspólnych list zakupów (offline-first) zgodn
 ## Struktura projektu
 
 ```text
-server/
-├── cmd/server/            # Punkt wejścia serwera HTTP/WS oraz CLI (invite create/list/revoke)
+.
+├── cmd/server/            # Punkt wejścia serwera HTTP/WS oraz CLI (invite, device, user, prune-db)
 ├── internal/
 │   ├── api/               # Router net/http, middleware auth/rate-limit, handlery REST
 │   ├── store/             # SQLite + embedowane migracje, modele, LWW, idempotency_records
@@ -30,7 +69,7 @@ server/
 
 ## Gotowe binarki (Raspberry Pi Zero 2 / Linux)
 
-W katalogu `server/` znajdują się gotowe statyczne binarki Linuksa (`CGO_ENABLED=0`), dzięki czemu na Raspberry Pi Zero 2 nie trzeba instalować Go ani kompilować ze źródeł:
+W katalogu głównym znajdują się gotowe statyczne binarki Linuksa (`CGO_ENABLED=0`), dzięki czemu na Raspberry Pi Zero 2 nie trzeba instalować Go ani kompilować ze źródeł:
 
 - `shoplist-server-linux-arm64` — Raspberry Pi Zero 2 W (Raspberry Pi OS **64-bit** / `aarch64`)
 - `shoplist-server-linux-armv7` — Raspberry Pi Zero 2 W (Raspberry Pi OS **32-bit** / `armv7l`)
@@ -104,6 +143,9 @@ docker compose exec server /usr/local/bin/server prune
 # Ręczne wygaszenie starych pustych/wykreślonych list (domyślnie automatycznie co 5m po 1h bez aktywności)
 docker compose exec server /usr/local/bin/server prune-lists
 
+# Ręczna konserwacja bazy SQLite (czyszczenie starych tombstone'ów, idempotency_records, wygasłych zaproszeń + WAL checkpoint + VACUUM)
+docker compose exec server /usr/local/bin/server prune-db
+
 # Udostępnienie listy innemu użytkownikowi
 docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <USER_UUID>
 ```
@@ -149,7 +191,7 @@ Serwer wysyła ciche powiadomienia `data`-only (`type: "sync_available"`) do urz
 
 1. W [Firebase Console](https://console.firebase.google.com/) utwórz projekt i dodaj aplikację Android (pobierz `google-services.json` do aplikacji klienckiej).
 2. Przejdź do **Project settings -> Service accounts -> Generate new private key** i pobierz plik JSON klucza konta usługi.
-3. Umieść plik jako `firebase-service-account.json` w katalogu `server/` i w `docker-compose.yml` odkomentuj montowanie wolumenu:
+3. Umieść plik jako `firebase-service-account.json` w katalogu głównym projektu i w `docker-compose.yml` odkomentuj montowanie wolumenu:
    ```yaml
    volumes:
      - shoplist_data:/data
@@ -192,8 +234,11 @@ go run ./cmd/server serve --addr :8080 --db ./data/shoplist.db
 | `WS_ALLOWED_ORIGINS` | *(puste)* | Dozwolone nagłówki `Origin` dla `/api/v1/ws` |
 | `INACTIVITY_TTL` | `1440h` (60 dni) | Czas bezczynności, po którym nieaktywne urządzenia i użytkownicy są automatycznie usuwani |
 | `INACTIVITY_PRUNE_INTERVAL` | `6h` | Częstotliwość automatycznego czyszczenia nieaktywnych kont i urządzeń |
-| `EXPIRED_LIST_TTL` | `1h` | Czas bez aktywnych niewykreślonych produktów i bez zmian, po którym listy (poza stałą `"Zakupy"`) wygasają |
+| `EXPIRED_LIST_TTL` | `1h` | Czas bez aktywnych niewykreślonych produktów i bez zmian, po którym listy (poza stałą `"Zakupy"` i listami przypiętymi `is_pinned=true`) wygasają |
 | `EXPIRED_LIST_INTERVAL` | `5m` | Częstotliwość sprawdzania wygasłych list |
+| `DB_TOMBSTONE_RETENTION` | `720h` (30 dni) | Czas przechowywania usuniętych rekordów (`deleted=1`) i starych zaproszeń przed fizycznym usunięciem z SQLite (przesuwa `min_available_version`) |
+| `DB_IDEMPOTENCY_RETENTION` | `168h` (7 dni) | Czas przechowywania rekordów w `idempotency_records` |
+| `DB_MAINTENANCE_INTERVAL` | `6h` | Częstotliwość automatycznej konserwacji SQLite (`PruneDatabase` + `wal_checkpoint` + `VACUUM`) |
 | `FCM_DEBOUNCE_WINDOW` | `7s` | Okno grupowania zmian przed wysłaniem pusha FCM |
 | `FIREBASE_CREDENTIALS_FILE` | *(puste)* | Ścieżka do JSON klucza konta usługi Firebase (`:ro`) |
 | `FIREBASE_CREDENTIALS_JSON` | *(puste)* | Zawartość JSON klucza konta usługi Firebase |

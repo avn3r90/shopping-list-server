@@ -55,6 +55,16 @@ func TestValidateRecipeURLAndSSRF(t *testing.T) {
 			wantSite: "aniagotuje.pl",
 		},
 		{
+			name:     "kwestiasmaku https",
+			url:      "https://www.kwestiasmaku.com/przepis/tarta-z-jablkami",
+			wantSite: "kwestiasmaku.com",
+		},
+		{
+			name:     "rozkoszny https",
+			url:      "https://www.rozkoszny.pl/makaron-z-dynia/",
+			wantSite: "rozkoszny.pl",
+		},
+		{
 			name:    "http rejected (https only)",
 			url:     "http://www.jadlonomia.com/przepisy/zupa-z-dyni/",
 			wantErr: recipes.ErrInvalidRecipeURL,
@@ -471,5 +481,102 @@ func TestParseHTMLTableRealExamples(t *testing.T) {
 				t.Fatalf("ingredients count got %d, want %d: %+v", len(rec.Ingredients), tc.wantCount, rec.Ingredients)
 			}
 		})
+	}
+}
+
+func TestParseKwestiaSmakuAndRozkoszny(t *testing.T) {
+	kwestiaSmakuHTML := `<!doctype html>
+<html>
+<head><meta property="og:image" content="https://www.kwestiasmaku.com/sites/default/files/tarta.jpg"></head>
+<body>
+  <h1>Tarta z jabłkami</h1>
+  <div class="field-name-field-zdjecie"><img src="https://www.kwestiasmaku.com/tarta.jpg"></div>
+  <div class="field-name-field-ilosc-porcji">6 porcji</div>
+  <div class="field-name-field-skladniki">
+    <div class="field-label">Składniki</div>
+    <div class="field-items">
+      <div class="field-item">
+        <div class="wyroznione">Ciasto</div>
+        <ul>
+          <li>250 g mąki pszennej</li>
+          <li>150 g masła</li>
+        </ul>
+        <div class="wyroznione">Nadzienie:</div>
+        <ul>
+          <li>4 jabłka</li>
+        </ul>
+        <p>szczypta cynamonu</p>
+      </div>
+    </div>
+  </div>
+  <div class="field-name-field-przygotowanie">
+    <p>1. Zagnieść ciasto z 50 g cukru.</p>
+  </div>
+</body>
+</html>`
+
+	recKS, err := recipes.ParseHTML(strings.NewReader(kwestiaSmakuHTML), "https://www.kwestiasmaku.com/przepis/tarta", "kwestiasmaku.com")
+	if err != nil {
+		t.Fatalf("kwestiasmaku ParseHTML error: %v", err)
+	}
+	if recKS.SourceSite != "kwestiasmaku.com" || recKS.Title != "Tarta z jabłkami" {
+		t.Fatalf("unexpected header: %+v", recKS)
+	}
+	if !approxEqual(recKS.Servings, floatPtr(6)) {
+		t.Fatalf("expected 6 servings, got %v", recKS.Servings)
+	}
+	if len(recKS.Ingredients) != 4 {
+		t.Fatalf("expected 4 ingredients (excluding steps), got %d: %+v", len(recKS.Ingredients), recKS.Ingredients)
+	}
+	if !strPtrEqual(recKS.Ingredients[0].Group, strPtr("Ciasto")) || !strPtrEqual(recKS.Ingredients[2].Group, strPtr("Nadzienie")) {
+		t.Fatalf("unexpected groups: %+v", recKS.Ingredients)
+	}
+
+	rozkosznyHTML := `<!doctype html>
+<html>
+<body>
+  <h1>Makaron z pieczoną dynią</h1>
+  <p class="has-background"><strong>Makaron z pieczoną dynią</strong><br><em>4 porcje</em><br>Sos<br>500 g dyni piżmowej<br>2 łyżki oliwy</p>
+  <p class="has-background">Do podania<br>1 garść pestek dyni<br>sól i pieprz do smaku</p>
+  <p class="has-background">1. Upiecz dynię w 200 stopniach.<br>2. Wymieszaj z makaronem.</p>
+</body>
+</html>`
+
+	recRoz, err := recipes.ParseHTML(strings.NewReader(rozkosznyHTML), "https://www.rozkoszny.pl/makaron-z-dynia/", "rozkoszny.pl")
+	if err != nil {
+		t.Fatalf("rozkoszny ParseHTML error: %v", err)
+	}
+	if recRoz.SourceSite != "rozkoszny.pl" || recRoz.Title != "Makaron z pieczoną dynią" {
+		t.Fatalf("unexpected header: %+v", recRoz)
+	}
+	if !approxEqual(recRoz.Servings, floatPtr(4)) {
+		t.Fatalf("expected 4 servings, got %v", recRoz.Servings)
+	}
+	if len(recRoz.Ingredients) != 4 {
+		t.Fatalf("expected 4 ingredients (steps ignored), got %d: %+v", len(recRoz.Ingredients), recRoz.Ingredients)
+	}
+	if !strPtrEqual(recRoz.Ingredients[0].Group, strPtr("Sos")) {
+		t.Fatalf("expected group Sos on first item, got %+v", recRoz.Ingredients[0])
+	}
+	if !strPtrEqual(recRoz.Ingredients[2].Group, strPtr("Do podania")) || !recRoz.Ingredients[2].Optional {
+		t.Fatalf("expected optional Do podania item, got %+v", recRoz.Ingredients[2])
+	}
+
+	rozkosznyJSONLDHTML := `<!doctype html>
+<html>
+<head>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Recipe","name":"Tosty francuskie","recipeYield":"2 porcje","recipeIngredient":["4 kromki chałki","2 jajka"]}
+</script>
+</head>
+<body><h1>Tosty francuskie</h1></body>
+</html>`
+
+	recRozLD, err := recipes.ParseHTML(strings.NewReader(rozkosznyJSONLDHTML), "https://rozkoszny.pl/tosty/", "rozkoszny.pl")
+	if err != nil {
+		t.Fatalf("rozkoszny JSON-LD fallback error: %v", err)
+	}
+	if len(recRozLD.Ingredients) != 2 || !approxEqual(recRozLD.Servings, floatPtr(2)) {
+		t.Fatalf("unexpected rozkoszny JSON-LD result: %+v", recRozLD)
 	}
 }
