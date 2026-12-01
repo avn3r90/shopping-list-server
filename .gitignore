@@ -1,0 +1,7 @@
+.env
+*.db
+*.sqlite*
+data/
+*.exe
+*.log
+.DS_Store

@@ -1,6 +1,6 @@
 # Shopping List Server (Offline-First)
 
-Samohostowany serwer API `v1` dla wspólnych list zakupów (offline-first) zgodny z kontraktem [`../API.md`](../API.md).
+Samohostowany serwer API `v1` dla wspólnych list zakupów (offline-first) zgodny z kontraktem [`./API.md`](./API.md).
 
 ## Stack
 
