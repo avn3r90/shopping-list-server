@@ -610,3 +610,124 @@ func TestParseKwestiaSmakuAndRozkoszny(t *testing.T) {
 		t.Fatalf("expected Masa group on last 2 items, got %+v", recReg.Ingredients[2:])
 	}
 }
+
+func TestParseAniaGotujeMultiGroupAndSeeLink(t *testing.T) {
+	kapsalonHTML := `<!doctype html>
+<html>
+<head>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Recipe","name":"Kapsalon domowy","recipeYield":"2 porcje","recipeIngredient":["500 g ziemniaków","400 g piersi z kurczaka","150 g sera gouda","3 łyżki majonezu"]}
+</script>
+</head>
+<body>
+  <h1>Kapsalon</h1>
+  <div class="post-ingredients-group">
+    <div class="post-ingredients-group-header"><strong>Frytki</strong></div>
+    <ul class="recipe-ing-list">
+      <li><span itemprop="recipeIngredient">500 g ziemniaków <a class="ingredient-see-link" href="#frytki">zobacz</a></span></li>
+      <li><span itemprop="recipeIngredient">2 łyżki oleju</span></li>
+    </ul>
+  </div>
+  <div class="post-ingredients-group">
+    <div class="ing-header"><strong>Mięso i ser</strong></div>
+    <ul class="recipe-ing-list">
+      <li><span itemprop="recipeIngredient">400 g piersi z kurczaka</span></li>
+      <li><span itemprop="recipeIngredient">150 g sera gouda</span></li>
+    </ul>
+  </div>
+  <div class="post-ingredients-group">
+    <div class="post-ingredients-group-header">Sos czosnkowy</div>
+    <ul class="recipe-ing-list">
+      <li><span itemprop="recipeIngredient">3 łyżki majonezu <a class="ingredient-see-link" href="#sos">zobacz</a></span></li>
+      <li><span itemprop="recipeIngredient">2 ząbki czosnku</span></li>
+    </ul>
+  </div>
+</body>
+</html>`
+
+	rec, err := recipes.ParseHTML(strings.NewReader(kapsalonHTML), "https://aniagotuje.pl/przepis/kapsalon", "aniagotuje.pl")
+	if err != nil {
+		t.Fatalf("ParseHTML error: %v", err)
+	}
+	if rec.Title != "Kapsalon domowy" || !approxEqual(rec.Servings, floatPtr(2)) {
+		t.Fatalf("expected JSON-LD metadata (Kapsalon domowy, 2 servings), got %+v", rec)
+	}
+	if len(rec.Ingredients) != 6 {
+		t.Fatalf("expected 6 ingredients across 3 groups, got %d: %+v", len(rec.Ingredients), rec.Ingredients)
+	}
+	if !strPtrEqual(rec.Ingredients[0].Group, strPtr("Frytki")) || rec.Ingredients[0].Name != "ziemniaków" {
+		t.Fatalf("expected Frytki item without 'zobacz' link, got %+v", rec.Ingredients[0])
+	}
+	if !strPtrEqual(rec.Ingredients[2].Group, strPtr("Mięso i ser")) {
+		t.Fatalf("expected Mięso i ser group, got %+v", rec.Ingredients[2])
+	}
+	if !strPtrEqual(rec.Ingredients[4].Group, strPtr("Sos czosnkowy")) || rec.Ingredients[4].Name != "majonezu" {
+		t.Fatalf("expected Sos czosnkowy item without 'zobacz' link, got %+v", rec.Ingredients[4])
+	}
+}
+
+func TestParseJadlonomiaRecipeCardAndJSONLDFallback(t *testing.T) {
+	recipeCardHTML := `<!doctype html>
+<html>
+<head>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Recipe","name":"Tarta czekoladowa z JSON-LD","recipeYield":"8 porcji","recipeIngredient":["200 g herbatników","400 ml mleczka kokosowego"]}
+</script>
+</head>
+<body>
+  <h1>Tarta czekoladowa</h1>
+  <div id="RecipeCard">
+    <h2>Tarta czekoladowa</h2>
+    <p>Składniki na 8 porcji</p>
+    <p><strong>Spód:</strong></p>
+    <ul>
+      <li>200 g herbatników (pokruszonych)</li>
+      <li>60 g oleju kokosowego</li>
+    </ul>
+    <p><strong>Krem:</strong></p>
+    <ul>
+      <li>400 ml mleczka kokosowego</li>
+      <li>200 g gorzkiej czekolady</li>
+    </ul>
+    <h3>Przygotowanie</h3>
+    <p>1. Wymieszaj 100 g cukru z kremem.</p>
+  </div>
+</body>
+</html>`
+
+	rec, err := recipes.ParseHTML(strings.NewReader(recipeCardHTML), "https://www.jadlonomia.com/przepisy/tarta-czekoladowa/", "jadlonomia.com")
+	if err != nil {
+		t.Fatalf("ParseHTML RecipeCard error: %v", err)
+	}
+	if !approxEqual(rec.Servings, floatPtr(8)) {
+		t.Fatalf("expected 8 servings, got %v", rec.Servings)
+	}
+	if len(rec.Ingredients) != 4 {
+		t.Fatalf("expected 4 ingredients (excluding steps), got %d: %+v", len(rec.Ingredients), rec.Ingredients)
+	}
+	if !strPtrEqual(rec.Ingredients[0].Group, strPtr("Spód")) || !strPtrEqual(rec.Ingredients[0].Note, strPtr("pokruszonych")) {
+		t.Fatalf("expected Spód group with note preserved from #RecipeCard, got %+v", rec.Ingredients[0])
+	}
+	if !strPtrEqual(rec.Ingredients[2].Group, strPtr("Krem")) {
+		t.Fatalf("expected Krem group from #RecipeCard, got %+v", rec.Ingredients[2])
+	}
+
+	// When #RecipeCard is absent, jadlonomia.com falls back to flat JSON-LD.
+	noCardHTML := `<!doctype html>
+<html>
+<head>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Recipe","name":"Zupa krem","recipeYield":"4 porcje","recipeIngredient":["1 kg dyni","500 ml bulionu"]}
+</script>
+</head>
+<body><h1>Zupa krem</h1></body>
+</html>`
+
+	recFallback, err := recipes.ParseHTML(strings.NewReader(noCardHTML), "https://www.jadlonomia.com/przepisy/zupa-krem/", "jadlonomia.com")
+	if err != nil {
+		t.Fatalf("ParseHTML JSON-LD fallback error: %v", err)
+	}
+	if recFallback.Title != "Zupa krem" || len(recFallback.Ingredients) != 2 {
+		t.Fatalf("unexpected JSON-LD fallback result: %+v", recFallback)
+	}
+}

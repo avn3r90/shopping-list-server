@@ -94,8 +94,17 @@ func ParseHTML(r io.Reader, sourceURL, sourceSite string) (*RecipeImport, error)
 		return nil, fmt.Errorf("%w: invalid HTML: %v", ErrRecipeParseFailed, err)
 	}
 
-	if sourceSite == "kwestiasmaku.com" {
+	switch sourceSite {
+	case "kwestiasmaku.com":
 		if rec := parseKwestiaSmaku(doc, sourceURL, sourceSite); rec != nil {
+			return clampRecipeLimits(rec), nil
+		}
+	case "aniagotuje.pl":
+		if rec := parseAniaGotuje(doc, sourceURL, sourceSite); rec != nil {
+			return clampRecipeLimits(rec), nil
+		}
+	case "jadlonomia.com":
+		if rec := parseJadlonomia(doc, sourceURL, sourceSite); rec != nil {
 			return clampRecipeLimits(rec), nil
 		}
 	}
@@ -144,8 +153,7 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max])
 }
 
-func parseFromJSONLD(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {
-	var found *RecipeImport
+func parseFromJSONLDObject(doc *goquery.Document, cb func(obj map[string]any) bool) {
 	doc.Find(`script[type="application/ld+json"]`).EachWithBreak(func(_ int, s *goquery.Selection) bool {
 		raw := strings.TrimSpace(s.Text())
 		if raw == "" {
@@ -159,6 +167,26 @@ func parseFromJSONLD(doc *goquery.Document, sourceURL, sourceSite string) *Recip
 		if obj == nil {
 			return true
 		}
+		return cb(obj)
+	})
+}
+
+func extractJSONLDMetadata(doc *goquery.Document) (title string, servings *float64) {
+	parseFromJSONLDObject(doc, func(obj map[string]any) bool {
+		if title == "" {
+			title = cleanText(extractString(obj["name"]))
+		}
+		if servings == nil {
+			servings = parseServingsValue(obj["recipeYield"])
+		}
+		return title == "" || servings == nil
+	})
+	return title, servings
+}
+
+func parseFromJSONLD(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {
+	var found *RecipeImport
+	parseFromJSONLDObject(doc, func(obj map[string]any) bool {
 		rawIngs := extractStringSlice(obj["recipeIngredient"])
 		if len(rawIngs) == 0 {
 			rawIngs = extractStringSlice(obj["ingredients"])
@@ -402,6 +430,207 @@ func parseFromHTMLBlocks(doc *goquery.Document, sourceURL, sourceSite string) *R
 
 	if servings == nil {
 		servings = extractServingsFromHTML(doc)
+	}
+
+	ingredients := normalizeIngredientLines(rawLines)
+	if len(ingredients) == 0 {
+		return nil
+	}
+
+	return &RecipeImport{
+		SourceURL:   sourceURL,
+		SourceSite:  sourceSite,
+		Title:       title,
+		Servings:    servings,
+		Ingredients: ingredients,
+	}
+}
+
+func parseJadlonomia(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {
+	card := doc.Find("#RecipeCard").First()
+	if card.Length() == 0 {
+		return nil
+	}
+
+	title, servings := extractJSONLDMetadata(doc)
+	if title == "" {
+		if h := cleanText(card.Find("h2, h1, .recipe-title").First().Text()); h != "" {
+			title = h
+		} else {
+			title = extractHTMLTitle(doc)
+		}
+	}
+	if title == "" {
+		return nil
+	}
+
+	var rawLines []string
+	if ingCont := card.Find(".ingredients, .recipe-ingredients").First(); ingCont.Length() > 0 {
+		rawLines = collectLinesFromContainer(ingCont, &servings)
+	} else {
+		htmlTitle := extractHTMLTitle(doc)
+		collectJadlonomiaLines(card, title, htmlTitle, &servings, &rawLines)
+	}
+
+	if servings == nil {
+		servings = extractServingsFromHTML(doc)
+	}
+
+	ingredients := normalizeIngredientLines(rawLines)
+	if len(ingredients) == 0 {
+		return nil
+	}
+
+	return &RecipeImport{
+		SourceURL:   sourceURL,
+		SourceSite:  sourceSite,
+		Title:       title,
+		Servings:    servings,
+		Ingredients: ingredients,
+	}
+}
+
+func collectJadlonomiaLines(sel *goquery.Selection, title, htmlTitle string, servings **float64, lines *[]string) bool {
+	if sel.HasClass("instructions") || sel.HasClass("recipe-instructions") || sel.HasClass("directions") || sel.HasClass("steps") {
+		return true
+	}
+	tag := goquery.NodeName(sel)
+	txt := cleanText(sel.Text())
+	lower := strings.ToLower(txt)
+	isTitle := strings.EqualFold(txt, title) || (htmlTitle != "" && strings.EqualFold(txt, htmlTitle))
+
+	switch tag {
+	case "h2", "h3", "h4", "h5":
+		if strings.Contains(lower, "przygotowanie") ||
+			strings.Contains(lower, "wykonanie") ||
+			strings.Contains(lower, "sposób") ||
+			strings.Contains(lower, "instrukcj") {
+			return true
+		}
+		if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
+			if *servings == nil {
+				*servings = parseServingsText(m[1])
+			}
+			return false
+		}
+		if txt != "" && !isTitle && !strings.HasPrefix(lower, "składniki") && len([]rune(txt)) <= 80 {
+			*lines = append(*lines, ensureColon(txt))
+		}
+	case "ul", "ol":
+		sel.Find("li").Each(func(_ int, li *goquery.Selection) {
+			if t := cleanText(li.Text()); t != "" {
+				*lines = append(*lines, t)
+			}
+		})
+	case "p":
+		if txt == "" {
+			return false
+		}
+		if strings.Contains(lower, "przygotowanie") && len([]rune(txt)) <= 40 {
+			return true
+		}
+		if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
+			if *servings == nil {
+				*servings = parseServingsText(m[1])
+			}
+			return false
+		}
+		if rozkosznyServingsRe.MatchString(txt) && len([]rune(txt)) <= 40 {
+			if parsed := parseServingsText(txt); parsed != nil {
+				if *servings == nil {
+					*servings = parsed
+				}
+				return false
+			}
+		}
+		if strings.HasSuffix(txt, ":") || (sel.Find("strong, b").Length() > 0 && cleanText(sel.Find("strong, b").Text()) == txt) {
+			if !strings.HasPrefix(lower, "składniki") && !isTitle {
+				*lines = append(*lines, ensureColon(txt))
+			}
+			return false
+		}
+		if len(*lines) > 0 && len([]rune(txt)) < 120 {
+			htmlFrag, _ := sel.Html()
+			for _, part := range splitBR(htmlFrag) {
+				if p := cleanText(stripTags(part)); p != "" {
+					*lines = append(*lines, p)
+				}
+			}
+		}
+	default:
+		stop := false
+		sel.Children().EachWithBreak(func(_ int, child *goquery.Selection) bool {
+			if collectJadlonomiaLines(child, title, htmlTitle, servings, lines) {
+				stop = true
+				return false
+			}
+			return true
+		})
+		return stop
+	}
+	return false
+}
+
+func parseAniaGotuje(doc *goquery.Document, sourceURL, sourceSite string) *RecipeImport {
+	groups := doc.Find(".post-ingredients-group")
+	allLists := doc.Find("ul.recipe-ing-list")
+	if groups.Length() == 0 && allLists.Length() == 0 {
+		return nil
+	}
+
+	title, servings := extractJSONLDMetadata(doc)
+	if title == "" {
+		title = extractHTMLTitle(doc)
+	}
+	if title == "" {
+		return nil
+	}
+	if servings == nil {
+		servings = extractServingsFromHTML(doc)
+	}
+
+	extractAniaItemText := func(li *goquery.Selection) string {
+		target := li.Find("[itemprop='recipeIngredient']").First()
+		if target.Length() == 0 {
+			target = li
+		}
+		cloned := target.Clone()
+		cloned.Find("a.ingredient-see-link").Remove()
+		return cleanText(cloned.Text())
+	}
+
+	var rawLines []string
+	if groups.Length() > 0 {
+		groups.Each(func(_ int, grp *goquery.Selection) {
+			var header string
+			for _, sel := range []string{
+				".post-ingredients-group-header strong",
+				".ing-header strong",
+				".post-ingredients-group-header",
+				".ing-header",
+			} {
+				if h := cleanText(grp.Find(sel).First().Text()); h != "" {
+					header = h
+					break
+				}
+			}
+			if header != "" {
+				rawLines = append(rawLines, ensureColon(header))
+			}
+			grp.Find("ul.recipe-ing-list > li").Each(func(_ int, li *goquery.Selection) {
+				if t := extractAniaItemText(li); t != "" {
+					rawLines = append(rawLines, t)
+				}
+			})
+		})
+	} else {
+		allLists.Each(func(_ int, ul *goquery.Selection) {
+			ul.ChildrenFiltered("li").Each(func(_ int, li *goquery.Selection) {
+				if t := extractAniaItemText(li); t != "" {
+					rawLines = append(rawLines, t)
+				}
+			})
+		})
 	}
 
 	ingredients := normalizeIngredientLines(rawLines)

@@ -91,7 +91,7 @@ func splitCSV(raw string) []string {
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	addr := fs.String("addr", envOrDefault("LISTEN_ADDR", ":8080"), "HTTP listen address")
+	addr := fs.String("addr", envOrDefault("LISTEN_ADDR", ":11987"), "HTTP listen address")
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
 	if err := fs.Parse(args); err != nil {
 		return err

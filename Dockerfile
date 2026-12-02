@@ -1,6 +1,15 @@
-# syntax=docker/dockerfile:1
+FROM golang:1.27-alpine AS builder
 
-# Szybki obraz produkcyjny na Alpine z gotowej statycznej binarki
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd ./cmd
+COPY internal ./internal
+
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
+
 FROM alpine:latest
 
 RUN apk add --no-cache ca-certificates tzdata \
@@ -8,20 +17,21 @@ RUN apk add --no-cache ca-certificates tzdata \
     && mkdir -p /data \
     && chown -R shoplist:shoplist /data
 
-COPY --chmod=0555 shoplist-server-linux-armv7 /usr/local/bin/server
+COPY --from=builder /out/server /usr/local/bin/server
+RUN chmod 0555 /usr/local/bin/server
 
 USER 10001:10001
 WORKDIR /app
 
-ENV LISTEN_ADDR=:8080 \
+ENV LISTEN_ADDR=:11987 \
     DB_PATH=/data/shoplist.db \
     FCM_DEBOUNCE_WINDOW=7s
 
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 11987
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:8080/api/v1/health || exit 1
+    CMD wget -qO- http://127.0.0.1:11987/api/v1/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/server"]
 CMD ["serve"]

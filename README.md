@@ -4,7 +4,7 @@ Samohostowany serwer API `v1` dla wspólnych list zakupów (offline-first) zgodn
 
 ## Szybki start (własny serwer w 5 minut)
 
-Wymagania: Linux (x86_64 lub ARM, np. Raspberry Pi / VPS) z zainstalowanym **Docker** i **Docker Compose** oraz otwarte porty `80`/`443` (lub własne reverse proxy / Tailscale).
+Wymagania: Linux (x86_64 lub ARM) z zainstalowanym **Docker** i **Docker Compose** oraz otwarte porty `80`/`443` (lub własne reverse proxy / Tailscale).
 
 1. **Sklonuj repozytorium i przejdź do katalogu projektu:**
    ```bash
@@ -43,7 +43,7 @@ Wymagania: Linux (x86_64 lub ARM, np. Raspberry Pi / VPS) z zainstalowanym **Doc
 
 ## Poradnik administratora (tokeny, użytkownicy, urządzenia)
 
-Wszystkie przykłady poniżej zakładają uruchomienie w Dockerze (`docker compose exec server /usr/local/bin/server ...`). Jeśli uruchamiasz binarkę bezpośrednio na hoście, zastąp ten początek przez np. `./shoplist-server-linux-armv7 --db ./data/shoplist.db ...`.
+Wszystkie przykłady poniżej zakładają uruchomienie w Dockerze (`docker compose exec server /usr/local/bin/server ...`). Jeśli uruchamiasz serwer bezpośrednio ze źródeł (bez Dockera), zastąp ten początek przez `go run ./cmd/server --db ./data/shoplist.db ...`.
 
 ### 1. Tworzenie tokenów i dodawanie domowników
 
@@ -122,7 +122,7 @@ docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <US
 - **WebSocket**: `github.com/coder/websocket` (ping/pong 30s/15s, broadcast sygnałów `sync_available` z pominięciem autora)
 - **FCM**: `firebase.google.com/go/v4` (wiadomości `data`-only z oknem grupowania i automatycznym usuwaniem wygasłych tokenów)
 - **Parser przepisów**: `github.com/PuerkitoBio/goquery` (JSON-LD `schema.org/Recipe` + dedykowane parsery HTML dla `jadlonomia.com`, `aniagotuje.pl`, `kwestiasmaku.com` i `rozkoszny.pl`, ochrona SSRF)
-- **Docker**: wieloetapowy build statycznej binarki na bazie `alpine:latest` + reverse proxy `caddy:alpine`
+- **Docker**: wieloetapowy build ze źródeł (`golang:1.27-alpine` → `alpine:latest`) + reverse proxy `caddy:alpine`
 
 ## Struktura projektu
 
@@ -139,22 +139,6 @@ docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <US
 ├── docker-compose.yml
 ├── Caddyfile
 └── .env.example
-```
-
-## Gotowa binarka (Raspberry Pi Zero 2 W / `armv7l`)
-
-W katalogu głównym znajduje się gotowa statyczna binarka dla Raspberry Pi Zero 2 W (`armv7l`, `CGO_ENABLED=0`), dzięki czemu na malinie nie trzeba instalować Go ani kompilować ze źródeł:
-
-- `shoplist-server-linux-armv7` — Raspberry Pi Zero 2 W (Raspberry Pi OS 32-bit / `armv7l`)
-
-Binarki dla `arm64` i `amd64` są dostępne w **Releases** na Gitea (albo można zbudować obraz ze źródeł przez `Dockerfile.source`). Domyślny `Dockerfile` kopiuje wyłącznie `shoplist-server-linux-armv7` (`.dockerignore` pomija `.git` i kod źródłowy dla szybkiego buildu).
-
-### Uruchomienie bezpośrednio na Raspberry Pi Zero 2 (bez Dockera)
-
-```bash
-chmod +x ./shoplist-server-linux-armv7
-./shoplist-server-linux-armv7 invite create
-./shoplist-server-linux-armv7 serve --addr :8080 --db ./data/shoplist.db
 ```
 
 ## Uruchomienie w Dockerze (zalecane)
@@ -252,14 +236,14 @@ go test -v ./...
 go run ./cmd/server invite create
 
 # Start serwera
-go run ./cmd/server serve --addr :8080 --db ./data/shoplist.db
+go run ./cmd/server serve --addr :11987 --db ./data/shoplist.db
 ```
 
 ## Zmienne środowiskowe
 
 | Zmienna | Domyślna wartość | Opis |
 |---|---|---|
-| `LISTEN_ADDR` | `:8080` | Adres nasłuchiwania HTTP/WS |
+| `LISTEN_ADDR` | `:11987` | Adres nasłuchiwania HTTP/WS |
 | `DB_PATH` | `./data/shoplist.db` | Ścieżka do pliku bazy SQLite (prawa `0600`) |
 | `HOUSEHOLD_SHARED` | `true` | Automatyczne współdzielenie wszystkich list pomiędzy aktywnymi użytkownikami instancji (`false` = izolacja per lista) |
 | `TRUSTED_PROXIES` | *(puste)* | Lista CIDR/IP zaufanych proxy dla `X-Forwarded-For` |

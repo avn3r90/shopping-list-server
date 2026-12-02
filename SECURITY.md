@@ -26,7 +26,7 @@ Serwer jest wystawiony w publicznym internecie (za reverse proxy Caddy kończąc
 
 ## 3. Lista kontrolna do ręcznej weryfikacji po wdrożeniu
 
-1. **Izolacja portu serwera**: sprawdź z zewnątrz (oraz na hoście przez `ss -tlnp`), że port `8080` serwera Go **nie** nasłuchuje na publicznym interfejsie (`0.0.0.0:8080` nie jest wystawiony na hosta); ruch zewnętrzny wchodzi wyłącznie przez Caddy na `80`/`443`.
+1. **Izolacja portu serwera**: sprawdź z zewnątrz (oraz na hoście przez `ss -tlnp`), że port `11987` serwera Go **nie** nasłuchuje na publicznym interfejsie (`0.0.0.0:11987` nie jest wystawiony na hosta); ruch zewnętrzny wchodzi wyłącznie przez Caddy na `80`/`443`.
 2. **TLS i nagłówki**: zweryfikuj `curl -I https://<domena>/api/v1/health` — obecne `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, brak nagłówków `Access-Control-Allow-Origin`.
 3. **Brak tokenów w logach**: wykonaj testowe logowanie (`POST /api/v1/auth/redeem`), wywołanie `/api/v1/me` oraz próbę WS; przeszukaj logi (`docker compose logs server caddy`) pod kątem prefiksów `inv_live_`, `dev_live_`, `wst_` — żaden sekret nie może się pojawić.
 4. **Uprawnienia bazy i sekrety**: sprawdź w wolumenie/kontenerze, że plik `/data/shoplist.db` ma prawa `0600`, klucz Firebase jest zamontowany jako `:ro`, a `server` działa jako UID `10001` (nie `root`) z rootfs `ro`.

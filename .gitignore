@@ -5,3 +5,4 @@ data/
 *.exe
 *.log
 .DS_Store
+shoplist-server-linux-*

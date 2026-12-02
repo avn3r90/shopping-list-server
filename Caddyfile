@@ -14,7 +14,7 @@
 
 	# Proxy wyłącznie ścieżek API i WebSocket (/api/v1/ws)
 	handle /api/v1/* {
-		reverse_proxy server:8080
+		reverse_proxy server:11987
 	}
 
 	handle {
