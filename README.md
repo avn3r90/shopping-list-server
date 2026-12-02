@@ -4,7 +4,7 @@ Samohostowany serwer API `v1` dla wspólnych list zakupów (offline-first) zgodn
 
 ## Szybki start (własny serwer w 5 minut)
 
-Wymagania: Linux (x86_64 lub ARM) z zainstalowanym **Docker** i **Docker Compose** oraz otwarte porty `80`/`443` (lub własne reverse proxy / Tailscale).
+Wymagania: Linux (`x86_64` lub `ARM`) z zainstalowanym **Docker** i **Docker Compose**.
 
 1. **Sklonuj repozytorium i przejdź do katalogu projektu:**
    ```bash
@@ -15,31 +15,32 @@ Wymagania: Linux (x86_64 lub ARM) z zainstalowanym **Docker** i **Docker Compose
    ```bash
    cp .env.example .env
    ```
-   Edytuj `.env` i ustaw `DOMAIN`:
-   - **Publiczna domena z własnym certyfikatem Let's Encrypt (bez innego proxy przed Caddy):**
-     ```env
-     DOMAIN=https://zakupy.twojadomena.pl
+   Wybierz wariant sieciowy:
+   - **Wariant A — masz własne zewnętrzne reverse proxy (np. Caddy / Nginx / Tailscale, które już terminuje HTTPS):**
+     Domyślnie `server` wystawia port `11987` na hosta (opcjonalnie zawęź przez `SERVER_PORT_BIND=127.0.0.1:11987:11987` w `.env`), a zewnętrzne proxy kierujesz na `http://<IP>:11987`.
+     ```bash
+     docker compose up -d --build
      ```
-   - **Za zewnętrznym reverse proxy, które samo terminuje HTTPS (np. Nginx / inne Caddy / Cloudflare / Tailscale):**
-     ```env
-     DOMAIN=http://zakupy.twojadomena.pl
+   - **Wariant B — chcesz użyć wbudowanego Caddy z automatycznym HTTPS (Let's Encrypt):**
+     Ustaw w `.env` `DOMAIN=https://zakupy.twojadomena.pl` (albo `DOMAIN=localhost` lokalnie) i uruchom z profilem `caddy`:
+     ```bash
+     docker compose --profile caddy up -d --build
      ```
-     *(Zapobiega to pętli przekierowań `308` między zewnętrznym proxy a wewnętrznym Caddy).*
-   - **Lokalnie w sieci LAN / do testów:** zostaw `DOMAIN=localhost`.
-3. **Uruchom serwer i Caddy:**
+     *(Jeśli przed tym Caddy stoi jeszcze inne proxy zdejmujące TLS, ustaw `DOMAIN=http://zakupy.twojadomena.pl`, żeby uniknąć pętli `308`).*
+3. **Sprawdź działanie API:**
    ```bash
-   docker compose up -d --build
-   ```
-4. **Sprawdź działanie API:**
-   ```bash
+   # Wariant A (bezpośrednio / za własnym proxy):
+   curl -i http://127.0.0.1:11987/api/v1/health
+   # Wariant B (przez wbudowane Caddy):
    curl -i https://zakupy.twojadomena.pl/api/v1/health
    # oczekiwane: HTTP 200 {"api_version":"v1",...,"status":"ok"}
    ```
-5. **Wygeneruj pierwszy token zaproszenia (administrator):**
+4. **Wygeneruj pierwszy token zaproszenia (administrator):**
    ```bash
    docker compose exec server /usr/local/bin/server invite create
    ```
-6. **Połącz aplikację Android:** wpisz adres serwera (`https://zakupy.twojadomena.pl`) oraz wygenerowany `Invite Token` (lub otwórz `Invite URI`). Kolejnych domowników dodasz przez `invite create --type new_user --role member`.
+   Gdy w bazie nie ma jeszcze żadnego użytkownika, domyślnie tworzone jest zaproszenie dla roli `admin`.
+5. **Połącz aplikację Android:** wpisz adres serwera (`https://zakupy.twojadomena.pl`) oraz wygenerowany `Invite Token` (lub otwórz `Invite URI`). Kolejnych domowników dodasz przez `invite create --type new_user --role member`.
 
 ## Poradnik administratora (tokeny, użytkownicy, urządzenia)
 
@@ -122,7 +123,7 @@ docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <US
 - **WebSocket**: `github.com/coder/websocket` (ping/pong 30s/15s, broadcast sygnałów `sync_available` z pominięciem autora)
 - **FCM**: `firebase.google.com/go/v4` (wiadomości `data`-only z oknem grupowania i automatycznym usuwaniem wygasłych tokenów)
 - **Parser przepisów**: `github.com/PuerkitoBio/goquery` (JSON-LD `schema.org/Recipe` + dedykowane parsery HTML dla `jadlonomia.com`, `aniagotuje.pl`, `kwestiasmaku.com` i `rozkoszny.pl`, ochrona SSRF)
-- **Docker**: wieloetapowy build ze źródeł (`golang:1.27-alpine` → `alpine:latest`) + reverse proxy `caddy:alpine`
+- **Docker**: szybki obraz na bazie `alpine:latest` z gotowych statycznych binarek (`amd64`, `arm64`, `armv7`; opcjonalnie `Dockerfile.source` do buildu ze źródeł) + opcjonalny profil `caddy:alpine`
 
 ## Struktura projektu
 
@@ -140,32 +141,6 @@ docker compose exec server /usr/local/bin/server list add-member <LIST_UUID> <US
 ├── Caddyfile
 └── .env.example
 ```
-
-## Uruchomienie w Dockerze (zalecane)
-
-1. Skopiuj plik konfiguracji środowiskowej:
-   ```bash
-   cp .env.example .env
-   ```
-   Ustaw `DOMAIN` (np. `zakupy.twojadomena.pl` — Caddy automatycznie uzyska certyfikat TLS z Let's Encrypt; lokalnie zostaw `localhost`).
-
-2. Zbuduj i uruchom kontenery:
-   ```bash
-   docker compose up -d --build
-   ```
-
-3. Sprawdź zdrowie serwera:
-   ```bash
-   curl https://zakupy.twojadomena.pl/api/v1/health
-   # lub lokalnie:
-   curl -k https://localhost/api/v1/health
-   ```
-
-4. Wygeneruj pierwsze zaproszenie administratora przez subkomendę CLI:
-   ```bash
-   docker compose exec server /usr/local/bin/server invite create
-   ```
-   Gdy w bazie nie ma jeszcze żadnego użytkownika, domyślnie tworzone jest zaproszenie dla roli `admin`. Wydrukowany `invite_token` (lub `invite_uri`) użyj w aplikacji Android (`POST /api/v1/auth/redeem`).
 
 ## Kopia zapasowa i odtwarzanie SQLite
 
