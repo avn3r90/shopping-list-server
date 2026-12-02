@@ -579,4 +579,34 @@ func TestParseKwestiaSmakuAndRozkoszny(t *testing.T) {
 	if len(recRozLD.Ingredients) != 2 || !approxEqual(recRozLD.Servings, floatPtr(2)) {
 		t.Fatalf("unexpected rozkoszny JSON-LD result: %+v", recRozLD)
 	}
+
+	rozkosznyRegressionHTML := `<!doctype html>
+<html>
+<body>
+  <h1>Tarta mango (słońce)</h1>
+  <p class="has-background has-drop-cap">To jest wstęp artykułu o słonecznej tarcie.<br>Druga linijka wstępu.</p>
+  <p class="has-background">Krótki akapit opisowy bez tagu br.</p>
+  <p class="has-background"><strong>Tarta mango (słońce)</strong><br><em>tortownica 23 cm</em><br>Spód<br>200 g herbatników<br>80 g masła</p>
+  <p class="has-background">Masa<br>2 dojrzałe mango<br>400 ml mleczka kokosowego</p>
+  <p class="has-background">Rady/porady<br>Wybierz bardzo dojrzałe mango.<br>Tartę można przechowywać w lodówce.</p>
+  <p class="has-background">1. Pokrusz herbatniki.<br>2. Wyłóż tortownicę 23 cm.</p>
+</body>
+</html>`
+
+	recReg, err := recipes.ParseHTML(strings.NewReader(rozkosznyRegressionHTML), "https://www.rozkoszny.pl/tarta-mango/", "rozkoszny.pl")
+	if err != nil {
+		t.Fatalf("rozkoszny regression ParseHTML error: %v", err)
+	}
+	if recReg.Servings != nil {
+		t.Fatalf("expected nil servings when <em> contains pan dimension (23 cm), got %v", *recReg.Servings)
+	}
+	if len(recReg.Ingredients) != 4 {
+		t.Fatalf("expected exactly 4 ingredients (no intro, no pan dim, no tips, no steps), got %d: %+v", len(recReg.Ingredients), recReg.Ingredients)
+	}
+	if !strPtrEqual(recReg.Ingredients[0].Group, strPtr("Spód")) || !strPtrEqual(recReg.Ingredients[1].Group, strPtr("Spód")) {
+		t.Fatalf("expected Spód group on first 2 items, got %+v", recReg.Ingredients[:2])
+	}
+	if !strPtrEqual(recReg.Ingredients[2].Group, strPtr("Masa")) || !strPtrEqual(recReg.Ingredients[3].Group, strPtr("Masa")) {
+		t.Fatalf("expected Masa group on last 2 items, got %+v", recReg.Ingredients[2:])
+	}
 }

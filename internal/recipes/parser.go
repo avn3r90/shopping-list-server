@@ -72,8 +72,10 @@ var (
 	pureASCIIFracRe   = regexp.MustCompile(`^(\d+)/(\d+)(?:\s+|$)(.*)$`)
 	decimalPrefixRe     = regexp.MustCompile(`^(\d+(?:[.,]\d+)?)(?:\s+|$)(.*)$`)
 	approxPrefixRe      = regexp.MustCompile(`(?i)^(?:ok\.?|około|mniej więcej)\s+`)
-	rozkosznyStepRe     = regexp.MustCompile(`^\d+\.\s+`)
-	rozkosznyServingsRe = regexp.MustCompile(`(?i)(?:porcj|osób|osob|kawałk|sztuk|bułk|bułek|słoik|babeczk|naleśnik)`)
+	rozkosznyStepRe      = regexp.MustCompile(`^\d+\.\s+`)
+	rozkosznyServingsRe  = regexp.MustCompile(`(?i)(?:porcj|osób|osob|kawałk|sztuk|bułk|bułek|słoik|babeczk|naleśnik)`)
+	rozkosznySkipBlockRe = regexp.MustCompile(`(?i)^(?:rady\s*/\s*porady|rady|porady|wskazówki|uwagi)\b`)
+	rozkosznyPanDimRe    = regexp.MustCompile(`(?i)(?:\bcm\b|\bmm\b|średnic|tortownic|form|blach|keksówk)`)
 )
 
 const (
@@ -508,14 +510,26 @@ func parseRozkoszny(doc *goquery.Document, sourceURL, sourceSite string) *Recipe
 	blockIdx := 0
 
 	doc.Find("p.has-background").EachWithBreak(func(_ int, p *goquery.Selection) bool {
+		if p.HasClass("has-drop-cap") {
+			return true
+		}
 		htmlFrag, _ := p.Html()
 		parts := splitBR(htmlFrag)
-		if len(parts) == 0 {
+		if len(parts) <= 1 {
 			return true
 		}
 
-		// Stop once we reach the numbered preparation steps block.
-		firstClean := cleanText(stripTags(parts[0]))
+		// Skip advice/tips blocks and stop once we reach the numbered preparation steps block.
+		var firstClean string
+		for _, rawPart := range parts {
+			if c := cleanText(stripTags(rawPart)); c != "" {
+				firstClean = c
+				break
+			}
+		}
+		if firstClean == "" || rozkosznySkipBlockRe.MatchString(firstClean) {
+			return true
+		}
 		if rozkosznyStepRe.MatchString(firstClean) {
 			return len(rawLines) == 0
 		}
@@ -541,7 +555,16 @@ func parseRozkoszny(doc *goquery.Document, sourceURL, sourceSite string) *Recipe
 				}
 			}
 
-			if isFirstBlock && (isEm || rozkosznyServingsRe.MatchString(line)) {
+			if isFirstBlock && isEm {
+				if !rozkosznyPanDimRe.MatchString(line) {
+					if parsed := parseServingsText(line); parsed != nil && servings == nil {
+						servings = parsed
+					}
+				}
+				continue
+			}
+
+			if isFirstBlock && rozkosznyServingsRe.MatchString(line) && !rozkosznyPanDimRe.MatchString(line) {
 				if parsed := parseServingsText(line); parsed != nil {
 					if servings == nil {
 						servings = parsed
