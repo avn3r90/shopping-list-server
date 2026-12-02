@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Szybki obraz produkcyjny na przypiętej wersji Alpine z gotowych statycznych binarek
-FROM alpine:3.21
+# Szybki obraz produkcyjny na Alpine z gotowej statycznej binarki
+FROM alpine:latest
 
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -H -u 10001 shoplist \
