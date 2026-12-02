@@ -1,15 +1,4 @@
-FROM golang:1.27-alpine AS builder
-
-WORKDIR /src
-
-COPY go.mod go.sum ./
-RUN go mod download
-
-COPY cmd ./cmd
-COPY internal ./internal
-
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
-
+# Szybki obraz produkcyjny na Alpine z gotowych statycznych binarek
 FROM alpine:latest
 
 RUN apk add --no-cache ca-certificates tzdata \
@@ -17,8 +6,16 @@ RUN apk add --no-cache ca-certificates tzdata \
     && mkdir -p /data \
     && chown -R shoplist:shoplist /data
 
-COPY --from=builder /out/server /usr/local/bin/server
-RUN chmod 0555 /usr/local/bin/server
+COPY shoplist-server-linux-* /tmp/bin/
+RUN arch="$(uname -m)" && \
+    case "$arch" in \
+        x86_64|amd64) cp /tmp/bin/shoplist-server-linux-amd64 /usr/local/bin/server ;; \
+        aarch64|arm64) cp /tmp/bin/shoplist-server-linux-arm64 /usr/local/bin/server ;; \
+        armv7l|armv7|arm|armv6l) cp /tmp/bin/shoplist-server-linux-armv7 /usr/local/bin/server ;; \
+        *) echo "Unsupported architecture: $arch" >&2 && exit 1 ;; \
+    esac && \
+    chmod 0555 /usr/local/bin/server && \
+    rm -rf /tmp/bin
 
 USER 10001:10001
 WORKDIR /app

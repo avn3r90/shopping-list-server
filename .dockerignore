@@ -7,10 +7,14 @@ LICENSE
 Caddyfile
 docker-compose.yml
 Dockerfile
+Dockerfile.source
+go.mod
+go.sum
+cmd/
+internal/
 scripts/
 data/
 *.db
 *.db-wal
 *.db-shm
 firebase-service-account.json
-shoplist-server-linux-*
