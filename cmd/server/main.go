@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -89,6 +91,48 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+const (
+	lowRAMThresholdBytes = 1024 * 1024 * 1024 // 1 GiB
+	lowRAMGoMemLimit     = 96 * 1024 * 1024   // 96 MiB
+)
+
+func configureAutoMemoryLimit(logger *slog.Logger) {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
+		return
+	}
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return
+	}
+	totalBytes, ok := parseProcMemTotalBytes(string(raw))
+	if !ok || totalBytes <= 0 || totalBytes >= lowRAMThresholdBytes {
+		return
+	}
+	debug.SetMemoryLimit(lowRAMGoMemLimit)
+	logger.Info("low_ram_memory_limit_enabled",
+		"total_ram_mib", totalBytes/(1024*1024),
+		"gomemlimit_mib", lowRAMGoMemLimit/(1024*1024),
+	)
+}
+
+func parseProcMemTotalBytes(meminfo string) (int64, bool) {
+	for _, line := range strings.Split(meminfo, "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "MemTotal:"))
+		if len(fields) == 0 {
+			return 0, false
+		}
+		kb, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil || kb <= 0 {
+			return 0, false
+		}
+		return kb * 1024, true
+	}
+	return 0, false
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("addr", envOrDefault("LISTEN_ADDR", ":11987"), "HTTP listen address")
@@ -98,6 +142,7 @@ func runServe(args []string) error {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	configureAutoMemoryLimit(logger)
 	st, err := openStore(*dbPath)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)

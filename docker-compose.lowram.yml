@@ -1,0 +1,12 @@
+services:
+  server:
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    environment:
+      GOMEMLIMIT: "${GOMEMLIMIT:-96MiB}"
+
+  caddy:
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5

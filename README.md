@@ -42,6 +42,12 @@ Wymagania: Linux (`x86_64` lub `ARM`) z zainstalowanym **Docker** i **Docker Com
    Gdy w bazie nie ma jeszcze żadnego użytkownika, domyślnie tworzone jest zaproszenie dla roli `admin`.
 5. **Połącz aplikację Android:** wpisz adres serwera (`https://zakupy.twojadomena.pl`) oraz wygenerowany `Invite Token` (lub otwórz `Invite URI`). Kolejnych domowników dodasz przez `invite create --type new_user --role member`.
 
+> **Urządzenia o małej ilości RAM (< 1 GB, np. Raspberry Pi Zero 2 W):**  
+> Serwer Go automatycznie wykrywa hosty z `< 1 GiB` RAM i ustawia miękki limit GC na `96 MiB` (o ile nie podano własnego `GOMEMLIMIT`). Aby dodatkowo nałożyć twarde limity Dockera (`mem_limit: 128m`, `cpus: 0.5`), dopisz w `.env`:
+> ```env
+> COMPOSE_FILE=docker-compose.yml:docker-compose.lowram.yml
+> ```
+
 ## Poradnik administratora (tokeny, użytkownicy, urządzenia)
 
 Wszystkie przykłady poniżej zakładają uruchomienie w Dockerze (`docker compose exec server /usr/local/bin/server ...`). Jeśli uruchamiasz serwer bezpośrednio ze źródeł (bez Dockera), zastąp ten początek przez `go run ./cmd/server --db ./data/shoplist.db ...`.
