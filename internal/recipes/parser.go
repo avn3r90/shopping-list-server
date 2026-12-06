@@ -469,7 +469,8 @@ func parseJadlonomia(doc *goquery.Document, sourceURL, sourceSite string) *Recip
 		rawLines = collectLinesFromContainer(ingCont, &servings)
 	} else {
 		htmlTitle := extractHTMLTitle(doc)
-		collectJadlonomiaLines(card, title, htmlTitle, &servings, &rawLines)
+		collecting := false
+		collectJadlonomiaLines(card, title, htmlTitle, &servings, &rawLines, &collecting)
 	}
 
 	if servings == nil {
@@ -490,7 +491,7 @@ func parseJadlonomia(doc *goquery.Document, sourceURL, sourceSite string) *Recip
 	}
 }
 
-func collectJadlonomiaLines(sel *goquery.Selection, title, htmlTitle string, servings **float64, lines *[]string) bool {
+func collectJadlonomiaLines(sel *goquery.Selection, title, htmlTitle string, servings **float64, lines *[]string, collecting *bool) bool {
 	if sel.HasClass("instructions") || sel.HasClass("recipe-instructions") || sel.HasClass("directions") || sel.HasClass("steps") {
 		return true
 	}
@@ -499,7 +500,29 @@ func collectJadlonomiaLines(sel *goquery.Selection, title, htmlTitle string, ser
 	lower := strings.ToLower(txt)
 	isTitle := strings.EqualFold(txt, title) || (htmlTitle != "" && strings.EqualFold(txt, htmlTitle))
 
+	if sel.HasClass("subtitle") {
+		if strings.Contains(lower, "przygotowanie") ||
+			strings.Contains(lower, "wykonanie") ||
+			strings.Contains(lower, "sposób") ||
+			strings.Contains(lower, "instrukcj") {
+			return true
+		}
+		if strings.Contains(lower, "składniki") {
+			*lines = (*lines)[:0]
+			*collecting = true
+			if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
+				if *servings == nil {
+					*servings = parseServingsText(m[1])
+				}
+			}
+			return false
+		}
+	}
+
 	switch tag {
+	case "hr":
+		*collecting = true
+		return false
 	case "h2", "h3", "h4", "h5":
 		if strings.Contains(lower, "przygotowanie") ||
 			strings.Contains(lower, "wykonanie") ||
@@ -507,16 +530,36 @@ func collectJadlonomiaLines(sel *goquery.Selection, title, htmlTitle string, ser
 			strings.Contains(lower, "instrukcj") {
 			return true
 		}
-		if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
-			if *servings == nil {
-				*servings = parseServingsText(m[1])
+		if strings.Contains(lower, "składniki") {
+			*lines = (*lines)[:0]
+			*collecting = true
+			if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
+				if *servings == nil {
+					*servings = parseServingsText(m[1])
+				}
 			}
 			return false
 		}
-		if txt != "" && !isTitle && !strings.HasPrefix(lower, "składniki") && len([]rune(txt)) <= 80 {
+		if txt != "" && !isTitle && len([]rune(txt)) <= 80 {
 			*lines = append(*lines, ensureColon(txt))
 		}
 	case "ul", "ol":
+		if sel.HasClass("list-unstyled") || strings.Contains(lower, "czas przygotowania") {
+			if *servings == nil {
+				sel.Find("li").EachWithBreak(func(_ int, li *goquery.Selection) bool {
+					liTxt := cleanText(li.Text())
+					if rozkosznyServingsRe.MatchString(liTxt) {
+						if parsed := parseServingsText(liTxt); parsed != nil {
+							*servings = parsed
+							return false
+						}
+					}
+					return true
+				})
+			}
+			*collecting = true
+			return false
+		}
 		sel.Find("li").Each(func(_ int, li *goquery.Selection) {
 			if t := cleanText(li.Text()); t != "" {
 				*lines = append(*lines, t)
@@ -526,12 +569,23 @@ func collectJadlonomiaLines(sel *goquery.Selection, title, htmlTitle string, ser
 		if txt == "" {
 			return false
 		}
-		if strings.Contains(lower, "przygotowanie") && len([]rune(txt)) <= 40 {
+		if (strings.Contains(lower, "przygotowanie") ||
+			strings.Contains(lower, "wykonanie") ||
+			strings.Contains(lower, "sposób") ||
+			strings.Contains(lower, "instrukcj")) && !strings.Contains(lower, "czas przygotowania") && len([]rune(txt)) <= 60 {
 			return true
 		}
-		if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
-			if *servings == nil {
-				*servings = parseServingsText(m[1])
+		if strings.Contains(lower, "czas przygotowania") {
+			*collecting = true
+			return false
+		}
+		if strings.Contains(lower, "składniki") && len([]rune(txt)) <= 60 {
+			*lines = (*lines)[:0]
+			*collecting = true
+			if m := servingsHeadingRe.FindStringSubmatch(txt); len(m) == 2 && m[1] != "" {
+				if *servings == nil {
+					*servings = parseServingsText(m[1])
+				}
 			}
 			return false
 		}
@@ -544,12 +598,12 @@ func collectJadlonomiaLines(sel *goquery.Selection, title, htmlTitle string, ser
 			}
 		}
 		if strings.HasSuffix(txt, ":") || (sel.Find("strong, b").Length() > 0 && cleanText(sel.Find("strong, b").Text()) == txt) {
-			if !strings.HasPrefix(lower, "składniki") && !isTitle {
+			if !isTitle {
 				*lines = append(*lines, ensureColon(txt))
 			}
 			return false
 		}
-		if len(*lines) > 0 && len([]rune(txt)) < 120 {
+		if (*collecting || len(*lines) > 0) && len([]rune(txt)) < 160 {
 			htmlFrag, _ := sel.Html()
 			for _, part := range splitBR(htmlFrag) {
 				if p := cleanText(stripTags(part)); p != "" {
@@ -560,7 +614,7 @@ func collectJadlonomiaLines(sel *goquery.Selection, title, htmlTitle string, ser
 	default:
 		stop := false
 		sel.Children().EachWithBreak(func(_ int, child *goquery.Selection) bool {
-			if collectJadlonomiaLines(child, title, htmlTitle, servings, lines) {
+			if collectJadlonomiaLines(child, title, htmlTitle, servings, lines, collecting) {
 				stop = true
 				return false
 			}

@@ -730,4 +730,65 @@ func TestParseJadlonomiaRecipeCardAndJSONLDFallback(t *testing.T) {
 	if recFallback.Title != "Zupa krem" || len(recFallback.Ingredients) != 2 {
 		t.Fatalf("unexpected JSON-LD fallback result: %+v", recFallback)
 	}
+
+	// #RecipeCard without explicit "Składniki:" heading (ul.list-unstyled + Czas przygotowania + <hr> before <p> ingredients).
+	noHeadingCardHTML := `<!doctype html>
+<html>
+<body>
+  <h1>Fasolka po meksykańsku</h1>
+  <div id="RecipeCard">
+    <h2>Fasolka po meksykańsku</h2>
+    <ul class="list-unstyled">
+      <li>Czas przygotowania: 30 minut</li>
+      <li>Porcje: 4 porcje</li>
+    </ul>
+    <hr>
+    <p>2 puszki czerwonej fasoli<br>1 puszka krojonych pomidorów<br>1 łyżeczka wędzonej papryki</p>
+    <p><strong>Przygotowanie:</strong></p>
+    <p>1. Podsmaż cebulę i dodaj 100 ml wody.</p>
+  </div>
+</body>
+</html>`
+
+	recNoHdr, err := recipes.ParseHTML(strings.NewReader(noHeadingCardHTML), "https://jadlonomia.com/przepisy/fasolka-po-meksykansku/", "jadlonomia.com")
+	if err != nil {
+		t.Fatalf("ParseHTML RecipeCard without Składniki heading error: %v", err)
+	}
+	if !approxEqual(recNoHdr.Servings, floatPtr(4)) {
+		t.Fatalf("expected 4 servings from ul.list-unstyled, got %v", recNoHdr.Servings)
+	}
+	if len(recNoHdr.Ingredients) != 3 {
+		t.Fatalf("expected 3 ingredients (excluding prep time and steps), got %d: %+v", len(recNoHdr.Ingredients), recNoHdr.Ingredients)
+	}
+	if recNoHdr.Ingredients[0].Name != "czerwonej fasoli" || recNoHdr.Ingredients[2].Name != "wędzonej papryki" {
+		t.Fatalf("unexpected ingredients: %+v", recNoHdr.Ingredients)
+	}
+
+	// When an explicit .subtitle with "składniki" appears later, earlier lines are cleared.
+	subtitleResetHTML := `<!doctype html>
+<html>
+<body>
+  <h1>Krem z batatów</h1>
+  <div id="RecipeCard">
+    <ul class="list-unstyled"><li>Czas przygotowania: 25 min</li></ul>
+    <hr>
+    <p>Krótki opis przed właściwymi składnikami</p>
+    <p class="subtitle">Składniki:</p>
+    <ul>
+      <li>500 g batatów</li>
+      <li>400 ml mleka kokosowego</li>
+    </ul>
+    <p class="subtitle">Wykonanie:</p>
+    <p>1. Ugotuj bataty.</p>
+  </div>
+</body>
+</html>`
+
+	recSub, err := recipes.ParseHTML(strings.NewReader(subtitleResetHTML), "https://jadlonomia.com/przepisy/krem-z-batatow/", "jadlonomia.com")
+	if err != nil {
+		t.Fatalf("ParseHTML .subtitle reset error: %v", err)
+	}
+	if len(recSub.Ingredients) != 2 || recSub.Ingredients[0].Name != "batatów" {
+		t.Fatalf("expected earlier description cleared at .subtitle Składniki, got %+v", recSub.Ingredients)
+	}
 }
